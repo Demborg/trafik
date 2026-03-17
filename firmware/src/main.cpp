@@ -316,8 +316,9 @@ void setup() {
         SPI.begin(EPD_SCK, -1, EPD_MOSI, EPD_CS);
         u8g2.begin(display);
 
-        // Full refresh every 10 cycles or on network update
-        bool isPartial = (bootCount % 10 != 0) && !needsNetwork;
+        // Full refresh every 10 cycles to prevent ghosting and clear DC drift.
+        // On initial boot (bootCount=0), 0 % 10 == 0, so it will be a full refresh.
+        bool isPartial = (bootCount % 10 != 0);
         
         // If we want a partial refresh, don't trigger the broken "Full Clear" during init
         prepareDisplay(!isPartial); 
