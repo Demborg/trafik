@@ -204,8 +204,8 @@ static void syncSystemTime(JsonDocument& doc) {
     }
 }
 
-static void prepareDisplay() {
-    display.init(0, true, 10, false);
+static void prepareDisplay(bool initial) {
+    display.init(0, initial, 10, false);
     display.setRotation(0);
     display.setFullWindow();
 }
@@ -311,13 +311,17 @@ void setup() {
 
         pinMode(EPD_PWR, OUTPUT);
         digitalWrite(EPD_PWR, HIGH);
+        delay(50); // Wait for power to stabilize
+
         SPI.begin(EPD_SCK, -1, EPD_MOSI, EPD_CS);
         u8g2.begin(display);
 
-        prepareDisplay();
-        
-        // Full refresh every 10 cycles or on network update to prevent ghosting
+        // Full refresh every 10 cycles or on network update
         bool isPartial = (bootCount % 10 != 0) && !needsNetwork;
+        
+        // If we want a partial refresh, don't trigger the broken "Full Clear" during init
+        prepareDisplay(!isPartial); 
+        
         Serial.printf("Rendering (partial=%d)\n", isPartial);
         renderFrame(doc, now, vBat, pBat, isPartial);
         
