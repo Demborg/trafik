@@ -34,10 +34,6 @@ export interface BatteryPoint {
   timestamp: string
 }
 
-export type LayoutId = 'poster' | 'ultra' | 'split' | 'minimal'
-export type ScenarioId = 'live' | 'now' | 'morning' | 'evening' | 'night'
-export type ScaleMode = 'fit' | 'actual' | 'distance'
-
 export interface RenderState {
   station: string
   nowUnix: number
