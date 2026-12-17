@@ -514,16 +514,18 @@ static void renderSnapshot(const DisplaySnapshot& s) {
 
 static void epdWriteCommand(uint8_t cmd, const uint8_t* data, size_t len) {
     SPI.beginTransaction(SPISettings(4000000, MSBFIRST, SPI_MODE0));
-    digitalWrite(EPD_CS, LOW);
     digitalWrite(EPD_DC, LOW);
+    digitalWrite(EPD_CS, LOW);
     SPI.transfer(cmd);
+    digitalWrite(EPD_CS, HIGH);
+    digitalWrite(EPD_DC, HIGH);
     if (len > 0) {
-        digitalWrite(EPD_DC, HIGH);
+        digitalWrite(EPD_CS, LOW);
         for (size_t i = 0; i < len; i++) {
             SPI.transfer(data[i]);
         }
+        digitalWrite(EPD_CS, HIGH);
     }
-    digitalWrite(EPD_CS, HIGH);
     SPI.endTransaction();
 }
 
@@ -532,6 +534,7 @@ static void epdWaitBusy(unsigned long timeoutMs = 8000) {
     while (digitalRead(EPD_BUSY) == HIGH && (millis() - start) < timeoutMs) {
         delay(5);
     }
+    Serial.printf("EPD busy wait: %lu ms (busy=%d)\n", millis() - start, digitalRead(EPD_BUSY));
 }
 
 static void epdFullRefreshSinglePass() {
@@ -547,13 +550,18 @@ static void epdFullRefreshSinglePass() {
 }
 
 static void updateDisplay(const DisplaySnapshot& cur, bool doFullRefresh) {
+    if (!canvas.getBuffer()) {
+        Serial.println("ERROR: canvas framebuffer allocation failed!");
+        return;
+    }
+
     pinMode(EPD_PWR, OUTPUT);
     digitalWrite(EPD_PWR, HIGH);
     delay(50);
 
-    // Initialize driver without bogus clear; then pin-configure SPI2 explicitly.
-    epd.init(0, false, 10, false);
+    // Configure SPI BEFORE epd.init() so epd.init() reclaims EPD_CS/EPD_RST as GPIO outputs.
     SPI.begin(EPD_SCK, -1, EPD_MOSI, EPD_CS);
+    epd.init(115200, false, 10, false);
     u8g2.begin(canvas);
 
     if (doFullRefresh || !prevSnapshot.valid) {
