@@ -135,9 +135,9 @@
 <style>
   :global(body) {
     margin: 0;
-    background: #fcfbf9;
-    color: #181818;
-    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    background: #faf9f5;
+    color: #161616;
+    font-family: "Helvetica Neue", Helvetica, Arial, system-ui, sans-serif;
   }
 
   main {
@@ -155,9 +155,10 @@
   .status-line {
     display: flex;
     justify-content: flex-end;
-    font-size: 0.75rem;
+    font-size: 0.76rem;
     color: #888;
+    font-variant-numeric: tabular-nums;
     min-height: 1.2rem;
-    margin-top: 0.5rem;
+    margin-top: 0.55rem;
   }
 </style>
