@@ -78,13 +78,22 @@
       ts: new Date(p.timestamp),
     }))
 
-    // Detect firmware version transitions to mark cleanly on the timeline
+    // Detect firmware version transitions, deduplicating rapid consecutive flashes so labels never overlap
+    const spanMs = data.length > 1 ? data[data.length - 1].ts.getTime() - data[0].ts.getTime() : 0
+    const minGapMs = spanMs * 0.14
     const versionChanges: { ts: Date; version: string }[] = []
     for (let i = 1; i < data.length; i++) {
       const prev = data[i - 1].version || ''
       const cur = data[i].version || ''
       if (cur && cur !== prev) {
-        versionChanges.push({ ts: data[i].ts, version: cur })
+        if (
+          versionChanges.length > 0 &&
+          data[i].ts.getTime() - versionChanges[versionChanges.length - 1].ts.getTime() < minGapMs
+        ) {
+          versionChanges[versionChanges.length - 1] = { ts: data[i].ts, version: cur }
+        } else {
+          versionChanges.push({ ts: data[i].ts, version: cur })
+        }
       }
     }
 
@@ -109,9 +118,9 @@
           y: 'y',
           text: 'label',
           frameAnchor: 'right',
-          dy: -7,
+          dy: 11,
           dx: -4,
-          fill: '#888',
+          fill: '#777',
           fontSize: 10,
         }),
       )
@@ -128,7 +137,7 @@
           dy: 10,
           dx: 4,
           textAnchor: 'start',
-          fill: '#777',
+          fill: '#666',
           fontSize: 10,
         }),
       )
@@ -165,9 +174,10 @@
         Plot.pointerX({
           x: 'ts',
           y: yKey,
-          fill: '#161616',
+          fill: '#ffffff',
           stroke: '#161616',
-          color: '#f3f2ec',
+          strokeWidth: 1.25,
+          fontSize: 11,
           title: (d) => {
             const timeStr = d.ts.toLocaleString('sv-SE', {
               month: 'short',
@@ -435,5 +445,10 @@
     width: 100%;
     height: auto;
     overflow: visible;
+  }
+
+  .plot-container :global([aria-label='tip'] text) {
+    fill: #161616;
+    font-weight: 500;
   }
 </style>
