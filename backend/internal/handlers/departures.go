@@ -8,44 +8,66 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"cloud.google.com/go/firestore"
 	"github.com/demborg/trafik/backend/internal/sl"
 )
 
+const (
+	stationName       = "Bagarmossen"
+	northboundDirCode = 1
+	maxNorthbound     = 6
+
+	departuresCacheTTL   = 30 * time.Second
+	departuresMaxStale   = 5 * time.Minute
+	weatherCacheTTL      = 15 * time.Minute
+	weatherMaxStale      = 2 * time.Hour
+)
+
+type departuresFetcher func(ctx context.Context) ([]sl.Departure, error)
+type weatherFetcher func(ctx context.Context, now time.Time) (*WeatherInfo, error)
+
 type Handler struct {
 	sl        *sl.Client
 	firestore *firestore.Client
+
+	fetchSL      departuresFetcher
+	fetchWeather weatherFetcher
+
+	depMu       sync.Mutex
+	depCached   []sl.Departure
+	depCachedAt time.Time
+
+	weatherMu       sync.Mutex
+	weatherCached   *WeatherInfo
+	weatherCachedAt time.Time
 }
 
 func New(client *sl.Client, fs *firestore.Client) *Handler {
 	return &Handler{
 		sl:        client,
 		firestore: fs,
+		fetchSL: func(ctx context.Context) ([]sl.Departure, error) {
+			return client.GetDepartures(ctx, sl.BagarmossenSiteID)
+		},
+		fetchWeather: fetchWeather,
 	}
 }
 
-type destinationView struct {
-	Destination string  `json:"destination"`
-	Departures  []int64 `json:"departures"` // unix timestamps
-}
-
-type lineView struct {
-	Line         string            `json:"line"`
-	Destinations []destinationView `json:"destinations"`
-}
-
-type groupView struct {
-	Label string     `json:"label"`
-	Lines []lineView `json:"lines"`
+type departureView struct {
+	Line        string `json:"line"`
+	Destination string `json:"destination"`
+	Departure   int64  `json:"departure"` // unix timestamp
 }
 
 type departuresResponse struct {
-	Groups                []groupView `json:"groups"`
-	Weather               string      `json:"weather,omitempty"`
-	SuggestedSleepSeconds int         `json:"suggested_sleep_seconds"`
-	ServerTime            int64       `json:"server_time"` // unix timestamp for client clock sync
+	Station               string          `json:"station"`
+	Northbound            []departureView `json:"northbound"`
+	Weather               *WeatherInfo    `json:"weather,omitempty"`
+	SuggestedSleepSeconds int             `json:"suggested_sleep_seconds"`
+	ServerTime            int64           `json:"server_time"` // unix timestamp for client clock sync
 }
 
 type departuresResult struct {
@@ -53,40 +75,15 @@ type departuresResult struct {
 	err        error
 }
 
-var typeOrder = map[string]int{
-	"METRO": 0,
-	"TRAIN": 1,
-	"TRAM":  2,
-	"BUS":   3,
-	"FERRY": 4,
-}
-
-var typeLabels = map[string]string{
-	"METRO": "Tunnelbana",
-	"TRAIN": "Pendeltåg",
-	"TRAM":  "Spårvagn",
-	"BUS":   "Buss",
-	"FERRY": "Färja",
-}
-
-func typeLabel(tp string) string {
-	if label, ok := typeLabels[strings.ToUpper(tp)]; ok {
-		return label
-	}
-	if len(tp) > 0 {
-		return strings.ToUpper(tp[:1]) + strings.ToLower(tp[1:])
-	}
-	return tp
-}
-
 func (h *Handler) Departures(w http.ResponseWriter, r *http.Request) {
 	vBat, _ := strconv.ParseFloat(r.URL.Query().Get("v_bat"), 64)
 	pBat, _ := strconv.Atoi(r.URL.Query().Get("p_bat"))
 	version := r.URL.Query().Get("version")
 
+	now := time.Now()
 	telemetryDone := h.logTelemetryAsync(vBat, pBat, version)
-	departuresCh := h.fetchDeparturesAsync(r.Context())
-	weatherCh := h.fetchWeatherAsync(r.Context())
+	departuresCh := h.fetchDeparturesAsync(r.Context(), now)
+	weatherCh := h.fetchWeatherAsync(r.Context(), now)
 
 	dr := <-departuresCh
 	weather := <-weatherCh
@@ -98,13 +95,14 @@ func (h *Handler) Departures(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	now := time.Now()
-	groups := buildGroups(dr.departures, now)
+	now = time.Now()
+	northbound := buildNorthbound(dr.departures, now)
 
 	resp := departuresResponse{
-		Groups:                groups,
+		Station:               stationName,
+		Northbound:            northbound,
 		Weather:               weather,
-		SuggestedSleepSeconds: suggestedSleep(groups, now),
+		SuggestedSleepSeconds: suggestedSleep(northbound, now),
 		ServerTime:            now.Unix(),
 	}
 
@@ -136,128 +134,111 @@ func (h *Handler) logTelemetryAsync(vBat float64, pBat int, version string) <-ch
 	return done
 }
 
-func (h *Handler) fetchDeparturesAsync(ctx context.Context) <-chan departuresResult {
+func (h *Handler) getDeparturesCached(ctx context.Context, now time.Time) ([]sl.Departure, error) {
+	h.depMu.Lock()
+	defer h.depMu.Unlock()
+
+	if !h.depCachedAt.IsZero() && now.Sub(h.depCachedAt) < departuresCacheTTL {
+		return h.depCached, nil
+	}
+
+	d, err := h.fetchSL(ctx)
+	if err != nil {
+		if !h.depCachedAt.IsZero() && now.Sub(h.depCachedAt) < departuresMaxStale {
+			log.Printf("SL fetch failed (%v); serving cached departures from %s ago", err, now.Sub(h.depCachedAt).Round(time.Second))
+			return h.depCached, nil
+		}
+		return nil, err
+	}
+
+	h.depCached = d
+	h.depCachedAt = now
+	return d, nil
+}
+
+func (h *Handler) getWeatherCached(ctx context.Context, now time.Time) *WeatherInfo {
+	h.weatherMu.Lock()
+	defer h.weatherMu.Unlock()
+
+	if h.weatherCached != nil && now.Sub(h.weatherCachedAt) < weatherCacheTTL {
+		return h.weatherCached
+	}
+
+	w, err := h.fetchWeather(ctx, now)
+	if err != nil {
+		if h.weatherCached != nil && now.Sub(h.weatherCachedAt) < weatherMaxStale {
+			log.Printf("SMHI fetch failed (%v); serving cached weather from %s ago", err, now.Sub(h.weatherCachedAt).Round(time.Second))
+			return h.weatherCached
+		}
+		log.Printf("weather fetch error: %v", err)
+		return nil
+	}
+
+	h.weatherCached = w
+	h.weatherCachedAt = now
+	return w
+}
+
+func (h *Handler) fetchDeparturesAsync(ctx context.Context, now time.Time) <-chan departuresResult {
 	ch := make(chan departuresResult, 1)
 	go func() {
-		d, err := h.sl.GetDepartures(ctx, sl.BagarmossenSiteID)
+		d, err := h.getDeparturesCached(ctx, now)
 		ch <- departuresResult{d, err}
 	}()
 	return ch
 }
 
-func (h *Handler) fetchWeatherAsync(ctx context.Context) <-chan string {
-	ch := make(chan string, 1)
+func (h *Handler) fetchWeatherAsync(ctx context.Context, now time.Time) <-chan *WeatherInfo {
+	ch := make(chan *WeatherInfo, 1)
 	go func() {
-		w, err := fetchWeather()
-		if err != nil {
-			log.Printf("weather fetch error: %v", err)
-			w = ""
-		}
-		ch <- w
+		ch <- h.getWeatherCached(ctx, now)
 	}()
 	return ch
 }
 
-// buildGroups groups departures by transport type → line → destination,
-// sorted by type priority (Tunnelbana first).
-func buildGroups(departures []sl.Departure, now time.Time) []groupView {
-	var typeOrder_ []string
-	groupData := map[string]*groupView{}
-
+// buildNorthbound filters to upcoming northbound metro departures (direction_code 1),
+// sorted chronologically and capped to keep the payload compact for the ESP32.
+func buildNorthbound(departures []sl.Departure, now time.Time) []departureView {
+	upcoming := make([]departureView, 0, maxNorthbound)
 	for _, d := range departures {
+		if !strings.EqualFold(d.Line.TransportMode, "METRO") {
+			continue
+		}
+		if d.DirectionCode != northboundDirCode {
+			continue
+		}
 		if d.ExpectedTime.Before(now) {
 			continue
 		}
-
-		tp := d.Line.TransportMode
-		if _, ok := groupData[tp]; !ok {
-			typeOrder_ = append(typeOrder_, tp)
-			gv := &groupView{Label: typeLabel(tp)}
-			groupData[tp] = gv
-		}
-		g := groupData[tp]
-
-		li := -1
-		for i, l := range g.Lines {
-			if l.Line == d.Line.Designation {
-				li = i
-				break
-			}
-		}
-		if li < 0 {
-			li = len(g.Lines)
-			g.Lines = append(g.Lines, lineView{Line: d.Line.Designation})
-		}
-
-		di := -1
-		for i, dest := range g.Lines[li].Destinations {
-			if dest.Destination == d.Destination {
-				di = i
-				break
-			}
-		}
-		if di < 0 {
-			di = len(g.Lines[li].Destinations)
-			g.Lines[li].Destinations = append(
-				g.Lines[li].Destinations,
-				destinationView{Destination: d.Destination},
-			)
-		}
-
-		g.Lines[li].Destinations[di].Departures = append(
-			g.Lines[li].Destinations[di].Departures, d.ExpectedTime.Unix(),
-		)
+		upcoming = append(upcoming, departureView{
+			Line:        d.Line.Designation,
+			Destination: d.Destination,
+			Departure:   d.ExpectedTime.Unix(),
+		})
 	}
 
-	for _, g := range groupData {
-		for i := range g.Lines {
-			for j := range g.Lines[i].Destinations {
-				deps := g.Lines[i].Destinations[j].Departures
-				if len(deps) > 3 {
-					g.Lines[i].Destinations[j].Departures = deps[:3]
-				}
-			}
-		}
-	}
-
-	sort.SliceStable(typeOrder_, func(i, j int) bool {
-		pi := typeOrder[strings.ToUpper(typeOrder_[i])]
-		pj := typeOrder[strings.ToUpper(typeOrder_[j])]
-		return pi < pj
+	sort.Slice(upcoming, func(i, j int) bool {
+		return upcoming[i].Departure < upcoming[j].Departure
 	})
 
-	groups := make([]groupView, 0, len(typeOrder_))
-	for _, tp := range typeOrder_ {
-		groups = append(groups, *groupData[tp])
+	if len(upcoming) > maxNorthbound {
+		upcoming = upcoming[:maxNorthbound]
 	}
-	return groups
+	return upcoming
 }
 
-// suggestedSleep returns a recommended deep-sleep duration in seconds,
-// waking a couple of minutes before the next departure.
-func suggestedSleep(groups []groupView, now time.Time) int {
+// suggestedSleep returns a recommended network-poll interval in seconds,
+// waking a few minutes before the next northbound train while avoiding rapid WiFi polling.
+func suggestedSleep(northbound []departureView, now time.Time) int {
 	const (
-		minSleep     = 60
+		minSleep     = 120
 		maxSleep     = 600
-		wakeAheadSec = 2 * 60
+		wakeAheadSec = 3 * 60
 	)
-	nowUnix := now.Unix()
-	first := int64(-1)
-	for _, g := range groups {
-		for _, l := range g.Lines {
-			for _, dest := range l.Destinations {
-				if len(dest.Departures) > 0 {
-					if first < 0 || dest.Departures[0] < first {
-						first = dest.Departures[0]
-					}
-				}
-			}
-		}
-	}
-	if first < 0 {
+	if len(northbound) == 0 {
 		return maxSleep
 	}
-	sleep := int(first - nowUnix - wakeAheadSec)
+	sleep := int(northbound[0].Departure - now.Unix() - wakeAheadSec)
 	if sleep < minSleep {
 		return minSleep
 	}

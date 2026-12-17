@@ -1,69 +1,46 @@
 <script lang="ts">
   import { onMount } from 'svelte'
-  import * as Plot from "@observablehq/plot"
+  import BatteryChart from './components/BatteryChart.svelte'
+  import EinkSimulator from './components/EinkSimulator.svelte'
+  import { buildMockState } from './lib/scenarios'
+  import type {
+    BatteryPoint,
+    DeparturesResponse,
+    LayoutId,
+    RenderState,
+    ScaleMode,
+    ScenarioId,
+  } from './lib/types'
 
-  const BACKEND_URL = import.meta.env.VITE_BACKEND_URL
+  const BACKEND_URL = import.meta.env.VITE_BACKEND_URL || 'http://localhost:8080'
 
-  interface DestinationView {
-    destination: string
-    departures: number[]  // unix timestamps
-  }
-
-  interface LineView {
-    line: string
-    destinations: DestinationView[]
-  }
-
-  interface GroupView {
-    label: string
-    lines: LineView[]
-  }
-
-  interface BatteryPoint {
-    v_bat: number
-    p_bat: number
-    version: string
-    timestamp: string
-  }
-
-  let groups: GroupView[] = $state([])
+  let liveData: DeparturesResponse | null = $state(null)
   let batteryPoints: BatteryPoint[] = $state([])
+  let batterySourceNote: string | null = $state(null)
   let batteryDays = $state(1)
-  let weather: string | null = $state(null)
   let error: string | null = $state(null)
   let loading = $state(true)
   let nextRefreshIn: number | null = $state(null)
-  let now = $state(Math.floor(Date.now() / 1000))  // unix seconds, updated every second
+  let now = $state(Math.floor(Date.now() / 1000))
 
-  function minutesUntil(ts: number): number {
-    return Math.floor((ts - now) / 60)
-  }
+  // Simulator controls
+  let layout: LayoutId = $state('minimal')
+  let scenario: ScenarioId = $state('live')
+  let strictOneBit = $state(true)
+  let scaleMode: ScaleMode = $state('fit')
+  let timeOffsetMin = $state(0)
 
-  function formatDepartures(minutes: number[]): string {
-    if (minutes.length === 0) return ''
-    const hasNow = minutes[0] === 0
-    const rest = hasNow ? minutes.slice(1) : minutes
-    if (hasNow && rest.length === 0) return 'Nu'
-    if (hasNow) return `Nu, ${rest.join(', ')} min`
-    return `${minutes.join(', ')} min`
-  }
-
-  function formatTime(unixSec: number): string {
-    const d = new Date(unixSec * 1000)
-    return d.toLocaleTimeString('sv-SE', { hour: '2-digit', minute: '2-digit' })
-  }
+  let refreshTimer: ReturnType<typeof setInterval> | null = null
 
   async function fetchDepartures() {
     loading = true
     try {
       const res = await fetch(`${BACKEND_URL}/departures`)
       if (!res.ok) throw new Error(`HTTP ${res.status}`)
-      const data = await res.json()
-      groups = data.groups
-      weather = data.weather ?? null
+      liveData = await res.json()
       error = null
-      if (data.suggested_sleep_seconds) {
-        scheduleRefresh(data.suggested_sleep_seconds)
+      if (liveData?.suggested_sleep_seconds) {
+        scheduleRefresh(liveData.suggested_sleep_seconds)
       }
     } catch (e) {
       error = String(e)
@@ -77,90 +54,34 @@
       const res = await fetch(`${BACKEND_URL}/battery?days=${batteryDays}`)
       if (!res.ok) throw new Error(`HTTP ${res.status}`)
       batteryPoints = await res.json()
-    } catch (e) {
-      console.error('Failed to fetch battery:', e)
+      batterySourceNote = null
+    } catch {
+      // In local dev without Firestore credentials, fall back to proxied production telemetry.
+      if (import.meta.env.DEV) {
+        try {
+          const res = await fetch(`/_prod_battery?days=${batteryDays}`)
+          if (res.ok) {
+            batteryPoints = await res.json()
+            batterySourceNote = 'via Cloud Run'
+            return
+          }
+        } catch {
+          // ignore
+        }
+      }
+      batteryPoints = []
+      batterySourceNote = null
     }
   }
 
-  let chartContainer: HTMLDivElement | undefined = $state()
-
-  $effect(() => {
-    if (batteryPoints.length > 0 && chartContainer) {
-      const data = batteryPoints.map(p => ({
-        ...p,
-        timestamp: new Date(p.timestamp)
-      }))
-
-      // Prepare data for second Y axis (voltage)
-      const vMin = Math.min(...data.map(d => d.v_bat))
-      const vMax = Math.max(...data.map(d => d.v_bat))
-      const vRange = vMax - vMin || 1
-      
-      const chart = Plot.plot({
-        style: {
-          background: "transparent",
-          fontFamily: "monospace",
-          fontSize: "10px",
-          color: "#444"
-        },
-        height: 180,
-        marginRight: 40,
-        x: {
-          label: null,
-          grid: true,
-          tickFormat: (d: Date) => d.toLocaleTimeString('sv-SE', { hour: '2-digit', minute: '2-digit' })
-        },
-        y: {
-          label: "batteri (%)",
-          domain: [0, 100],
-          grid: true
-        },
-        marks: [
-          Plot.ruleY([0]),
-          Plot.lineY(data, {
-            x: "timestamp",
-            y: "p_bat",
-            stroke: "version",
-            strokeWidth: 2,
-            curve: "step-after"
-          }),
-          Plot.axisY({
-             anchor: "right",
-             label: "volt (V)",
-             ticks: 5,
-             domain: [vMin, vMax],
-             tickFormat: d => d.toFixed(1)
-          }),
-          Plot.lineY(data, {
-            x: "timestamp",
-            y: d => ((d.v_bat - vMin) / vRange) * 100,
-            stroke: "version",
-            strokeWidth: 1,
-            strokeDasharray: "2,2",
-            opacity: 0.5
-          }),
-          Plot.tip(data, Plot.pointer({
-            x: "timestamp",
-            y: "p_bat",
-            title: d => `${d.timestamp.toLocaleString('sv-SE')}\n${d.p_bat}% (${d.v_bat.toFixed(2)}V)\n${d.version || 'unknown'}`
-          }))
-        ],
-        color: {
-          scheme: "Tableau10"
-        }
-      })
-
-      chartContainer.innerHTML = ''
-      chartContainer.appendChild(chart)
-    }
-  })
-
   function scheduleRefresh(seconds: number) {
+    if (refreshTimer) clearInterval(refreshTimer)
     nextRefreshIn = seconds
-    const interval = setInterval(() => {
+    refreshTimer = setInterval(() => {
       nextRefreshIn = (nextRefreshIn ?? 0) - 1
       if (nextRefreshIn <= 0) {
-        clearInterval(interval)
+        if (refreshTimer) clearInterval(refreshTimer)
+        refreshTimer = null
         nextRefreshIn = null
         fetchDepartures()
         fetchBattery()
@@ -168,144 +89,185 @@
     }, 1000)
   }
 
+  const latestBattery = $derived(
+    batteryPoints.length > 0 ? batteryPoints[batteryPoints.length - 1] : null,
+  )
+
+  const renderState: RenderState = $derived.by(() => {
+    const simulatedNow = now + timeOffsetMin * 60
+    if (scenario !== 'live') {
+      return buildMockState(scenario, simulatedNow)
+    }
+
+    const vBat = latestBattery?.v_bat ?? 3.92
+    const pBat = latestBattery?.p_bat ?? 78
+    const looksLikeUsb = latestBattery !== null && vBat < 2.5
+
+    return {
+      station: liveData?.station ?? 'Bagarmossen',
+      nowUnix: simulatedNow,
+      northbound: liveData?.northbound ?? [],
+      weather: liveData?.weather ?? null,
+      batteryPct: looksLikeUsb ? 100 : pBat,
+      batteryVolt: vBat,
+      charging: looksLikeUsb,
+    }
+  })
+
   onMount(() => {
-    setInterval(() => { now = Math.floor(Date.now() / 1000) }, 1000)
+    const clockInterval = setInterval(() => {
+      now = Math.floor(Date.now() / 1000)
+    }, 1000)
     fetchDepartures()
     fetchBattery()
+    return () => {
+      clearInterval(clockInterval)
+      if (refreshTimer) clearInterval(refreshTimer)
+    }
   })
 </script>
 
 <main>
-  <h1>Bagarmossen <span class="clock">{formatTime(now)}</span></h1>
-  {#if weather !== null}
-    <p class="weather">{weather}</p>
-  {/if}
-  {#if loading}
-    <p>Laddar…</p>
-  {:else if error}
-    <p class="error">{error}</p>
-  {:else}
-    {#each groups as group}
-      <section>
-        <h2>{group.label}</h2>
-        {#each group.lines as l}
-          {#each l.destinations as dest}
-            {@const upcoming = dest.departures.map(minutesUntil).filter(m => m >= 0)}
-            {#if upcoming.length > 0}
-              <div class="row">
-                <span class="line">{l.line}</span>
-                <span class="destination">{dest.destination}</span>
-                <span class="times">{formatDepartures(upcoming)}</span>
-              </div>
-            {/if}
-          {/each}
-        {/each}
-      </section>
-    {/each}
+  <header>
+    <div>
+      <h1>Trafik · E-Ink Simulator</h1>
+      <p class="subtitle">Bagarmossen norrut · live-preview av 4.26" display + telemetri</p>
+    </div>
+    <div class="header-meta">
+      {#if loading}
+        <span>Hämtar…</span>
+      {:else if error}
+        <span class="error">Backend-fel: {error}</span>
+      {:else if nextRefreshIn !== null}
+        <span>Uppdaterar om {nextRefreshIn}s</span>
+      {/if}
+      <button class="refresh-btn" onclick={() => { fetchDepartures(); fetchBattery() }}>
+        Uppdatera nu
+      </button>
+    </div>
+  </header>
 
-    {#if batteryPoints.length > 0}
-      <section class="battery">
-        <div class="header-with-controls">
-          <h2>Batteri</h2>
-          <div class="controls">
-            {#each [1, 2, 7, 30] as d}
-              <button 
-                class:active={batteryDays === d} 
-                onclick={() => { batteryDays = d; fetchBattery(); }}
-              >
-                {d === 1 ? '24h' : d === 2 ? '48h' : d + 'd'}
-              </button>
-            {/each}
-          </div>
-        </div>
-        <div class="battery-status">
-          <span>{batteryPoints[batteryPoints.length - 1].p_bat}%</span>
-          <span class="voltage">{batteryPoints[batteryPoints.length - 1].v_bat.toFixed(2)}V</span>
-        </div>
-        <div bind:this={chartContainer} class="plot-container"></div>
-      </section>
+  <EinkSimulator
+    {renderState}
+    {layout}
+    {scenario}
+    {strictOneBit}
+    {scaleMode}
+    onLayoutChange={(id) => (layout = id)}
+    onScenarioChange={(id) => {
+      scenario = id
+      timeOffsetMin = 0
+    }}
+    onStrictOneBitChange={(v) => (strictOneBit = v)}
+    onScaleModeChange={(m) => (scaleMode = m)}
+  />
+
+  <section class="tweak-bar">
+    <label>
+      <span>Spola tid: <strong>{timeOffsetMin >= 0 ? `+${timeOffsetMin}` : timeOffsetMin} min</strong></span>
+      <input type="range" min="-5" max="20" step="1" bind:value={timeOffsetMin} />
+    </label>
+    {#if timeOffsetMin !== 0}
+      <button class="reset-btn" onclick={() => (timeOffsetMin = 0)}>Återställ</button>
     {/if}
-  {/if}
-  {#if nextRefreshIn !== null}
-    <p class="refresh">uppdatering om {nextRefreshIn}s</p>
-  {/if}
+  </section>
+
+  <BatteryChart
+    points={batteryPoints}
+    days={batteryDays}
+    sourceNote={batterySourceNote}
+    onDaysChange={(d) => {
+      batteryDays = d
+      fetchBattery()
+    }}
+  />
 </main>
 
 <style>
-  main {
-    font-family: monospace;
-    max-width: 480px;
-    margin: 2rem auto;
-    padding: 1rem;
+  :global(body) {
+    margin: 0;
+    background: #fcfbf9;
+    color: #181818;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   }
-  h1 {
-    display: flex;
-    justify-content: space-between;
-    align-items: baseline;
-  }
-  .clock { font-size: 1rem; font-weight: normal; color: #555; }
-  .weather { font-size: 0.85rem; color: #666; margin: -0.75rem 0 0.5rem; }
-  h2 {
-    font-size: 0.85rem;
-    text-transform: uppercase;
-    letter-spacing: 0.1em;
-    color: #888;
-    margin: 1.5rem 0 0.25rem;
-    padding-bottom: 0.25rem;
-  }
-  section h2 { border-bottom: 1px solid #ddd; }
-  .header-with-controls h2 { border-bottom: none; margin: 0; }
-  .row {
-    display: flex;
-    gap: 1rem;
-    padding: 0.3rem 0;
-    border-bottom: 1px solid #f0f0f0;
-  }
-  .line { font-weight: bold; width: 2rem; flex-shrink: 0; }
-  .destination { flex: 1; }
-  .times { margin-left: auto; white-space: nowrap; }
-  .error { color: red; }
-  .refresh { font-size: 0.75rem; color: #aaa; margin-top: 1.5rem; }
 
-  .battery { margin-top: 1.5rem; }
-  .header-with-controls {
+  main {
+    max-width: 920px;
+    margin: 1.5rem auto 3rem;
+    padding: 0 1.25rem;
+  }
+
+  header {
     display: flex;
     justify-content: space-between;
+    align-items: flex-end;
+    gap: 1rem;
+    flex-wrap: wrap;
+    margin-bottom: 1rem;
+  }
+
+  h1 {
+    margin: 0;
+    font-size: 1.25rem;
+    letter-spacing: -0.02em;
+  }
+
+  .subtitle {
+    margin: 0.2rem 0 0;
+    font-size: 0.8rem;
+    color: #666;
+  }
+
+  .header-meta {
+    display: flex;
     align-items: center;
-    border-bottom: 1px solid #ddd;
-    margin-top: 1.5rem;
+    gap: 0.75rem;
+    font-size: 0.78rem;
+    color: #666;
   }
-  .header-with-controls h2 { padding: 0.5rem 0; }
-  .controls { display: flex; gap: 0.5rem; }
-  .controls button {
-    background: none;
-    border: 1px solid #eee;
-    font-family: monospace;
-    font-size: 0.7rem;
-    padding: 2px 6px;
+
+  .error {
+    color: #b91c1c;
+  }
+
+  .refresh-btn,
+  .reset-btn {
+    background: #fff;
+    border: 1px solid #d7d6d0;
+    border-radius: 5px;
+    font-family: inherit;
+    font-size: 0.75rem;
+    padding: 0.3rem 0.65rem;
     cursor: pointer;
-    color: #888;
+    color: #333;
   }
-  .controls button.active {
-    background: #888;
-    color: white;
+
+  .refresh-btn:hover,
+  .reset-btn:hover {
     border-color: #888;
   }
-  .battery-status {
+
+  .tweak-bar {
     display: flex;
-    justify-content: space-between;
-    font-size: 0.85rem;
-    margin-bottom: 0.25rem;
+    align-items: center;
+    gap: 0.75rem;
+    margin-top: 0.75rem;
+    padding: 0.6rem 0.9rem;
+    background: #f6f6f4;
+    border: 1px solid #e4e3de;
+    border-radius: 8px;
+    font-size: 0.8rem;
   }
-  .voltage { color: #888; }
-  .plot-container {
-    width: 100%;
-    margin-top: 0.5rem;
-    background: transparent;
+
+  .tweak-bar label {
+    display: flex;
+    align-items: center;
+    gap: 0.75rem;
+    flex: 1;
   }
-  .plot-container :global(svg) {
-    max-width: 100%;
-    height: auto;
-    overflow: visible;
+
+  .tweak-bar input[type='range'] {
+    flex: 1;
+    max-width: 260px;
   }
 </style>

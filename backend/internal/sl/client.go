@@ -63,6 +63,8 @@ type line struct {
 type Departure struct {
 	Line          line   `json:"line"`
 	Destination   string `json:"destination"`
+	Direction     string `json:"direction"`
+	DirectionCode int    `json:"direction_code"`
 	ScheduledTime slTime `json:"scheduled"`
 	ExpectedTime  slTime `json:"expected"`
 }
