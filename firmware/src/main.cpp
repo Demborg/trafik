@@ -3,7 +3,6 @@
 #include <WiFi.h>
 #include <WiFiUdp.h>
 #include <WiFiClientSecure.h>
-#include <HTTPClient.h>
 #include <ArduinoJson.h>
 #include <Adafruit_GFX.h>
 #include <sys/time.h>
@@ -746,14 +745,86 @@ static bool connectToWiFi(bool& usedFastPath) {
     return true;
 }
 
-static void extractUrlHost(const char* url, char* dst, size_t dstSize) {
+static void splitUrl(const char* url, char* host, size_t hostSize, char* path, size_t pathSize) {
     const char* start = strstr(url, "://");
     start = start ? start + 3 : url;
-    const char* end = strchr(start, '/');
-    size_t len = end ? (size_t)(end - start) : strlen(start);
-    if (len >= dstSize) len = dstSize - 1;
-    memcpy(dst, start, len);
-    dst[len] = '\0';
+    const char* slash = strchr(start, '/');
+    size_t hostLen = slash ? (size_t)(slash - start) : strlen(start);
+    if (hostLen >= hostSize) hostLen = hostSize - 1;
+    memcpy(host, start, hostLen);
+    host[hostLen] = '\0';
+    copyStr(path, pathSize, slash ? slash : "/");
+}
+
+static bool readHttpLine(WiFiClientSecure& client, char* buf, size_t bufSize, uint32_t deadlineMs) {
+    size_t len = 0;
+    while ((int32_t)(millis() - deadlineMs) < 0) {
+        if (client.available() > 0) {
+            int c = client.read();
+            if (c < 0) continue;
+            if (c == '\n') {
+                while (len > 0 && buf[len - 1] == '\r') len--;
+                buf[len] = '\0';
+                return true;
+            }
+            if (len + 1 < bufSize) {
+                buf[len++] = (char)c;
+            }
+        } else if (!client.connected()) {
+            break;
+        } else {
+            delay(2);
+        }
+    }
+    buf[len] = '\0';
+    return len > 0;
+}
+
+static int readHttpBytes(WiFiClientSecure& client, char* dst, size_t maxBytes, int contentLen, uint32_t deadlineMs) {
+    size_t total = 0;
+    while ((int32_t)(millis() - deadlineMs) < 0) {
+        if (contentLen >= 0 && total >= (size_t)contentLen) {
+            break;
+        }
+        int avail = client.available();
+        if (avail > 0) {
+            size_t want = maxBytes - total;
+            if (contentLen >= 0 && (size_t)contentLen - total < want) {
+                want = (size_t)contentLen - total;
+            }
+            if (want == 0) {
+                return -1; // Overflowed buffer
+            }
+            if ((size_t)avail < want) want = (size_t)avail;
+            int n = client.read((uint8_t*)(dst + total), want);
+            if (n > 0) total += (size_t)n;
+        } else if (!client.connected()) {
+            break;
+        } else {
+            delay(2);
+        }
+    }
+    if (contentLen >= 0 && total < (size_t)contentLen) {
+        return -1; // Truncated
+    }
+    dst[total] = '\0';
+    return (int)total;
+}
+
+static int readChunkedBody(WiFiClientSecure& client, char* dst, size_t maxBytes, uint32_t deadlineMs) {
+    size_t total = 0;
+    char line[32];
+    while (readHttpLine(client, line, sizeof(line), deadlineMs)) {
+        long chunkLen = strtol(line, nullptr, 16);
+        if (chunkLen <= 0) break;
+        if (total + (size_t)chunkLen > maxBytes) return -1;
+        int n = readHttpBytes(client, dst + total, maxBytes - total, (int)chunkLen, deadlineMs);
+        if (n < 0) return -1;
+        total += (size_t)n;
+        readHttpLine(client, line, sizeof(line), deadlineMs); // trailing CRLF
+    }
+    dst[total] = '\0';
+    return (int)total;
 }
 
 struct NetworkResult {
@@ -774,6 +845,10 @@ static NetworkResult fetchDepartures(float vBat, int pBat) {
         return { false, millis() - wifiStart, 0 };
     }
 
+    char host[128];
+    char basePath[128];
+    splitUrl(BACKEND_URL, host, sizeof(host), basePath, sizeof(basePath));
+
     bool uploadTelemetry = (
         bootCount == 0 ||
         telem.sleepSec >= TELEMETRY_UPLOAD_INTERVAL_SEC ||
@@ -781,19 +856,19 @@ static NetworkResult fetchDepartures(float vBat, int pBat) {
         telem.pendingReset != (int)ESP_RST_DEEPSLEEP
     );
 
-    char url[512];
+    char reqPath[512];
     if (uploadTelemetry) {
         int rssi = WiFi.RSSI();
         char devId[8];
         getDeviceId(devId, sizeof(devId));
 
         snprintf(
-            url, sizeof(url),
+            reqPath, sizeof(reqPath),
             "%s?v_bat=%.2f&p_bat=%d&version=%s&dev=%s&boot=%d&rst=%s&rssi=%d"
             "&wifi_conn_ms=%lu&polls=%lu&wakes=%lu&net_fail=%lu"
             "&epd_full=%lu&epd_part=%lu&epd_skip=%lu"
             "&wifi_ms=%lu&http_ms=%lu&epd_ms=%lu&awake_ms=%lu&sleep_s=%lu",
-            BACKEND_URL, vBat, pBat, FIRMWARE_VERSION, devId, bootCount,
+            basePath, vBat, pBat, FIRMWARE_VERSION, devId, bootCount,
             resetReasonName(telem.pendingReset), rssi,
             (unsigned long)wifiConnMs,
             (unsigned long)telem.polls, (unsigned long)telem.wakes, (unsigned long)telem.netFails,
@@ -803,11 +878,8 @@ static NetworkResult fetchDepartures(float vBat, int pBat) {
             (unsigned long)telem.sleepSec
         );
     } else {
-        copyStr(url, sizeof(url), BACKEND_URL);
+        copyStr(reqPath, sizeof(reqPath), basePath);
     }
-
-    char host[128];
-    extractUrlHost(BACKEND_URL, host, sizeof(host));
 
     uint32_t httpStart = millis();
     IPAddress serverIp;
@@ -845,36 +917,63 @@ static NetworkResult fetchDepartures(float vBat, int pBat) {
     }
     uint32_t tlsMs = millis() - tlsStart;
 
-    HTTPClient http;
-    http.setTimeout(10000);
-    http.setReuse(false);
-
     uint32_t getStart = millis();
     int code = -1;
-    if (tlsOk && http.begin(client, url)) {
-        code = http.GET();
+    int contentLen = -1;
+    bool chunked = false;
+    uint32_t deadlineMs = getStart + 10000;
+
+    if (tlsOk) {
+        char req[640];
+        int reqLen = snprintf(
+            req, sizeof(req),
+            "GET %s HTTP/1.1\r\n"
+            "Host: %s\r\n"
+            "User-Agent: Trafik-ESP32\r\n"
+            "Accept-Encoding: identity\r\n"
+            "Connection: close\r\n\r\n",
+            reqPath, host
+        );
+        if (reqLen > 0 && reqLen < (int)sizeof(req) &&
+            client.write((const uint8_t*)req, (size_t)reqLen) == (size_t)reqLen) {
+            char line[256];
+            if (readHttpLine(client, line, sizeof(line), deadlineMs) &&
+                strncmp(line, "HTTP/1.", 7) == 0) {
+                const char* sp = strchr(line, ' ');
+                if (sp) code = atoi(sp + 1);
+                while (readHttpLine(client, line, sizeof(line), deadlineMs) && line[0] != '\0') {
+                    if (strncasecmp(line, "Content-Length:", 15) == 0) {
+                        contentLen = atoi(line + 15);
+                    } else if (strncasecmp(line, "Transfer-Encoding:", 18) == 0 &&
+                               strstr(line + 18, "chunked") != nullptr) {
+                        chunked = true;
+                    }
+                }
+            }
+        }
     }
     uint32_t getMs = millis() - getStart;
 
     bool success = false;
     uint32_t bodyMs = 0;
-    if (code == HTTP_CODE_OK) {
+    if (code == 200) {
+        static char rxBuf[sizeof(cachedPayload)];
         uint32_t bodyStart = millis();
-        String body = http.getString();
+        int n = chunked
+            ? readChunkedBody(client, rxBuf, sizeof(rxBuf) - 1, deadlineMs)
+            : readHttpBytes(client, rxBuf, sizeof(rxBuf) - 1, contentLen, deadlineMs);
         bodyMs = millis() - bodyStart;
-        if (body.length() < sizeof(cachedPayload)) {
-            strncpy(cachedPayload, body.c_str(), sizeof(cachedPayload) - 1);
-            cachedPayload[sizeof(cachedPayload) - 1] = '\0';
+        if (n > 0) {
+            memcpy(cachedPayload, rxBuf, (size_t)n + 1);
             success = true;
         } else {
-            Serial.printf("Response too large for cache (%d bytes)\n", body.length());
+            Serial.printf("HTTP body read failed (len=%d)\n", contentLen);
         }
     } else {
-        Serial.printf("HTTP error: %s\n", http.errorToString(code).c_str());
+        Serial.printf("HTTP error: code=%d tlsOk=%d\n", code, tlsOk ? 1 : 0);
     }
     uint32_t httpMs = millis() - httpStart;
 
-    http.end();
     client.stop();
     WiFi.disconnect(false);
     WiFi.mode(WIFI_OFF);
