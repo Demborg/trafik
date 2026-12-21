@@ -1,6 +1,7 @@
 #include <Arduino.h>
 #include <SPI.h>
 #include <WiFi.h>
+#include <WiFiUdp.h>
 #include <WiFiClientSecure.h>
 #include <HTTPClient.h>
 #include <ArduinoJson.h>
@@ -685,7 +686,11 @@ static bool waitForWiFi(uint32_t timeoutMs) {
 static bool connectToWiFi(bool& usedFastPath) {
     usedFastPath = false;
     WiFi.persistent(false);
+    WiFi.setAutoReconnect(false);
     WiFi.mode(WIFI_STA);
+    // Disable DTIM modem sleep during our brief ~1s burst so TLS/HTTP packets
+    // aren't delayed by 100-300ms AP beacon intervals.
+    WiFi.setSleep(false);
 
     if (netCache.wifiValid) {
         WiFi.config(IPAddress(netCache.ip), IPAddress(netCache.gateway),
@@ -694,6 +699,14 @@ static bool connectToWiFi(bool& usedFastPath) {
         WiFi.begin(WIFI_SSID, WIFI_PASSWORD, netCache.channel, netCache.bssid, true);
         if (waitForWiFi(4000)) {
             usedFastPath = true;
+            // Warm the gateway ARP entry before TCP SYN so static-IP wakes
+            // don't drop SYN #1 and hit lwIP's 3-second retransmit timeout.
+            WiFiUDP arpProbe;
+            if (arpProbe.beginPacket(IPAddress(netCache.gateway), 9)) {
+                arpProbe.write((uint8_t)0);
+                arpProbe.endPacket();
+            }
+            delay(25);
             Serial.printf("WiFi fast reconnect ok! IP: %s\n", WiFi.localIP().toString().c_str());
             return true;
         }

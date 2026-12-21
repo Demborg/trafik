@@ -174,8 +174,6 @@ func (h *Handler) Departures(w http.ResponseWriter, r *http.Request) {
 	suggested := suggestedSleep(northbound, now)
 	reqMs := int(time.Since(reqStart).Milliseconds())
 
-	h.logTelemetry(in, suggested, reqMs, dr.cacheHit, wr.cacheHit)
-
 	resp := departuresResponse{
 		Station:               stationName,
 		Northbound:            northbound,
@@ -184,8 +182,23 @@ func (h *Handler) Departures(w http.ResponseWriter, r *http.Request) {
 		ServerTime:            now.Unix(),
 	}
 
+	payload, err := json.Marshal(resp)
+	if err != nil {
+		log.Printf("error marshaling departures response: %v", err)
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(resp)
+	w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+	w.Write(payload)
+	if flusher, ok := w.(http.Flusher); ok {
+		flusher.Flush()
+	}
+
+	// Write telemetry after flushing the response so the ESP32 can power down
+	// WiFi immediately without waiting on Firestore latency.
+	h.logTelemetry(in, suggested, reqMs, dr.cacheHit, wr.cacheHit)
 }
 
 func (h *Handler) logTelemetry(in telemetryInput, suggestedSleepS, reqMs int, slCacheHit, weatherCacheHit bool) {
