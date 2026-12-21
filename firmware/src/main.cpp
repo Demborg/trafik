@@ -7,6 +7,7 @@
 #include <sys/time.h>
 #include <math.h>
 #include <string.h>
+#include <esp_system.h>
 
 #include <gdeq/GxEPD2_426_GDEQ0426T82.h>
 #include <U8g2_for_Adafruit_GFX.h>
@@ -59,10 +60,64 @@ struct DisplaySnapshot {
     int laterSymbol[MAX_FORECAST_SLOTS];
 };
 
+// Cumulative per-period telemetry persisted in RTC memory and uploaded on the
+// next successful network poll (zero extra wakeups or radio packets).
+struct TelemetryAccum {
+    uint32_t wakes;
+    uint32_t netFails;
+    uint32_t epdFull;
+    uint32_t epdPart;
+    uint32_t epdSkip;
+    uint32_t wifiMs;
+    uint32_t httpMs;
+    uint32_t epdMs;
+    uint32_t awakeMs;
+    uint32_t sleepSec;
+    int pendingReset;
+};
+
 RTC_DATA_ATTR static int bootCount = 0;
 RTC_DATA_ATTR static char cachedPayload[4096] = {0};
 RTC_DATA_ATTR static int cyclesUntilNextPoll = 0;
 RTC_DATA_ATTR static DisplaySnapshot prevSnapshot = {};
+RTC_DATA_ATTR static TelemetryAccum telem = {};
+
+static void getDeviceId(char* dst, size_t dstSize) {
+    uint64_t mac = ESP.getEfuseMac();
+    snprintf(dst, dstSize, "%02x%02x%02x",
+             (unsigned)((mac >> 24) & 0xFF),
+             (unsigned)((mac >> 32) & 0xFF),
+             (unsigned)((mac >> 40) & 0xFF));
+}
+
+static const char* resetReasonName(int reason) {
+    switch (reason) {
+        case ESP_RST_POWERON:   return "poweron";
+        case ESP_RST_EXT:       return "ext";
+        case ESP_RST_SW:        return "sw";
+        case ESP_RST_PANIC:     return "panic";
+        case ESP_RST_INT_WDT:
+        case ESP_RST_TASK_WDT:
+        case ESP_RST_WDT:       return "wdt";
+        case ESP_RST_DEEPSLEEP: return "deepsleep";
+        case ESP_RST_BROWNOUT:  return "brownout";
+        default:                return "other";
+    }
+}
+
+static void resetTelemetryAccum() {
+    telem.wakes = 0;
+    telem.netFails = 0;
+    telem.epdFull = 0;
+    telem.epdPart = 0;
+    telem.epdSkip = 0;
+    telem.wifiMs = 0;
+    telem.httpMs = 0;
+    telem.epdMs = 0;
+    telem.awakeMs = 0;
+    telem.sleepSec = 0;
+    telem.pendingReset = (int)ESP_RST_DEEPSLEEP;
+}
 
 static GxEPD2_426_GDEQ0426T82 epd(EPD_CS, EPD_DC, EPD_RST, EPD_BUSY);
 static GFXcanvas1 canvas(EINK_W, EINK_H);
@@ -139,7 +194,8 @@ static void copyStr(char* dst, size_t dstSize, const char* src) {
 }
 
 static DisplaySnapshot buildSnapshot(JsonDocument& doc, time_t now, float vBat, int pBat) {
-    DisplaySnapshot s = {};
+    DisplaySnapshot s;
+    memset(&s, 0, sizeof(s));
     s.valid = true;
 
     struct tm tm;
@@ -615,17 +671,49 @@ static void connectToWiFi() {
     }
 }
 
-static bool fetchDepartures(float vBat, int pBat) {
+struct NetworkResult {
+    bool success;
+    uint32_t wifiTotalMs;
+    uint32_t httpMs;
+};
+
+static NetworkResult fetchDepartures(float vBat, int pBat) {
+    uint32_t wifiStart = millis();
     connectToWiFi();
-    if (WiFi.status() != WL_CONNECTED) return false;
+    uint32_t wifiConnMs = millis() - wifiStart;
+
+    if (WiFi.status() != WL_CONNECTED) {
+        WiFi.disconnect(true);
+        WiFi.mode(WIFI_OFF);
+        return { false, millis() - wifiStart, 0 };
+    }
+
+    int rssi = WiFi.RSSI();
+    char devId[8];
+    getDeviceId(devId, sizeof(devId));
 
     Serial.println("Fetching departures...");
     HTTPClient http;
-    char url[256];
-    snprintf(url, sizeof(url), "%s?v_bat=%.2f&p_bat=%d&version=%s", BACKEND_URL, vBat, pBat, FIRMWARE_VERSION);
+    char url[512];
+    snprintf(
+        url, sizeof(url),
+        "%s?v_bat=%.2f&p_bat=%d&version=%s&dev=%s&boot=%d&rst=%s&rssi=%d"
+        "&wifi_conn_ms=%lu&wakes=%lu&net_fail=%lu"
+        "&epd_full=%lu&epd_part=%lu&epd_skip=%lu"
+        "&wifi_ms=%lu&http_ms=%lu&epd_ms=%lu&awake_ms=%lu&sleep_s=%lu",
+        BACKEND_URL, vBat, pBat, FIRMWARE_VERSION, devId, bootCount,
+        resetReasonName(telem.pendingReset), rssi,
+        (unsigned long)wifiConnMs,
+        (unsigned long)telem.wakes, (unsigned long)telem.netFails,
+        (unsigned long)telem.epdFull, (unsigned long)telem.epdPart, (unsigned long)telem.epdSkip,
+        (unsigned long)telem.wifiMs, (unsigned long)telem.httpMs,
+        (unsigned long)telem.epdMs, (unsigned long)telem.awakeMs,
+        (unsigned long)telem.sleepSec
+    );
     http.begin(url);
     http.setTimeout(10000);
 
+    uint32_t httpStart = millis();
     int code = http.GET();
     Serial.printf("HTTP %d\n", code);
 
@@ -642,11 +730,17 @@ static bool fetchDepartures(float vBat, int pBat) {
     } else {
         Serial.printf("Error: %s\n", http.errorToString(code).c_str());
     }
+    uint32_t httpMs = millis() - httpStart;
 
     http.end();
     WiFi.disconnect(true);
     WiFi.mode(WIFI_OFF);
-    return success;
+    uint32_t wifiTotalMs = millis() - wifiStart;
+
+    if (success) {
+        resetTelemetryAccum();
+    }
+    return { success, wifiTotalMs, httpMs };
 }
 
 // =============================================================================
@@ -654,22 +748,44 @@ static bool fetchDepartures(float vBat, int pBat) {
 // =============================================================================
 
 void setup() {
+    uint32_t wakeStartMs = millis();
+
     Serial.begin(115200);
-    Serial.printf("\n=== Trafik Display (Boot: %d, Cycle: %d, FW: %s) ===\n",
-                  bootCount, cyclesUntilNextPoll, FIRMWARE_VERSION);
+    esp_reset_reason_t rst = esp_reset_reason();
+    if (rst != ESP_RST_DEEPSLEEP || telem.pendingReset == 0) {
+        telem.pendingReset = (int)rst;
+    }
+
+    Serial.printf("\n=== Trafik Display (Boot: %d, Cycle: %d, Rst: %s, FW: %s) ===\n",
+                  bootCount, cyclesUntilNextPoll, resetReasonName(telem.pendingReset), FIRMWARE_VERSION);
 
     // Read battery ONCE before WiFi or EPD powers on (no load sag)
     float vBat = readBatteryVoltage();
     int pBat = calculateBatteryPercentage(vBat);
     Serial.printf("Battery: %.2fV (%d%%)%s\n", vBat, pBat, vBat < 2.50f ? " [USB]" : "");
 
+    // Decrement first so cyclesUntilNextPoll == N means exactly N wake intervals until next poll
+    if (bootCount > 0 && cyclesUntilNextPoll > 0) {
+        cyclesUntilNextPoll--;
+    }
     bool needsNetwork = (bootCount == 0 || cyclesUntilNextPoll <= 0 || cachedPayload[0] == '\0');
     bool networkSuccess = false;
 
     if (needsNetwork) {
-        networkSuccess = fetchDepartures(vBat, pBat);
+        NetworkResult net = fetchDepartures(vBat, pBat);
+        networkSuccess = net.success;
+        telem.wifiMs += net.wifiTotalMs;
+        telem.httpMs += net.httpMs;
+        if (!networkSuccess) {
+            telem.netFails++;
+        }
+
         if (!networkSuccess && bootCount == 0) {
             Serial.println("Initial fetch failed, sleeping...");
+            telem.wakes++;
+            telem.awakeMs += (millis() - wakeStartMs);
+            telem.sleepSec += POLL_FALLBACK_SLEEP_SECONDS;
+            Serial.flush();
             esp_sleep_enable_timer_wakeup(POLL_FALLBACK_SLEEP_SECONDS * 1000000ULL);
             esp_deep_sleep_start();
         }
@@ -680,13 +796,11 @@ void setup() {
         if (needsNetwork && networkSuccess) {
             syncSystemTime(doc);
             int suggested = doc["suggested_sleep_seconds"] | (NETWORK_POLL_EVERY_N_CYCLES * 60);
-            cyclesUntilNextPoll = max(1, suggested / 60);
+            cyclesUntilNextPoll = max(1, (suggested + 30) / 60);
             Serial.printf("Network sync ok, next poll in %d cycles\n", cyclesUntilNextPoll);
         } else if (needsNetwork && !networkSuccess) {
             cyclesUntilNextPoll = 1;
             Serial.println("Network failed, retrying next cycle");
-        } else {
-            cyclesUntilNextPoll--;
         }
 
         setenv("TZ", "CET-1CEST,M3.5.0,M10.5.0/3", 1);
@@ -698,8 +812,16 @@ void setup() {
         bool doFullRefresh = (bootCount == 0 || !prevSnapshot.valid || (bootCount % FULL_REFRESH_EVERY_N_CYCLES == 0));
         if (!doFullRefresh && memcmp(&curSnapshot, &prevSnapshot, sizeof(DisplaySnapshot)) == 0) {
             Serial.println("No display changes, skipping refresh");
+            telem.epdSkip++;
         } else {
+            uint32_t epdStart = millis();
             updateDisplay(curSnapshot, doFullRefresh);
+            telem.epdMs += (millis() - epdStart);
+            if (doFullRefresh || !prevSnapshot.valid) {
+                telem.epdFull++;
+            } else {
+                telem.epdPart++;
+            }
             prevSnapshot = curSnapshot;
         }
     } else {
@@ -709,7 +831,11 @@ void setup() {
     }
 
     bootCount++;
-    Serial.printf("Sleeping for %d seconds...\n", DISPLAY_REFRESH_SLEEP_SECONDS);
+    telem.wakes++;
+    telem.awakeMs += (millis() - wakeStartMs);
+    telem.sleepSec += DISPLAY_REFRESH_SLEEP_SECONDS;
+    Serial.printf("Sleeping for %d seconds (awake: %lu ms)...\n",
+                  DISPLAY_REFRESH_SLEEP_SECONDS, (unsigned long)(millis() - wakeStartMs));
     Serial.flush();
     esp_sleep_enable_timer_wakeup(DISPLAY_REFRESH_SLEEP_SECONDS * 1000000ULL);
     esp_deep_sleep_start();

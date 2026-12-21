@@ -3,6 +3,8 @@ package handlers
 import (
 	"context"
 	"errors"
+	"math"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -107,27 +109,147 @@ func TestDeparturesCacheAndStaleFallback(t *testing.T) {
 	}
 
 	// First call populates cache.
-	got, err := h.getDeparturesCached(context.Background(), now)
-	if err != nil || len(got) != 1 || calls != 1 {
-		t.Fatalf("first fetch failed: len=%d calls=%d err=%v", len(got), calls, err)
+	got, hit, err := h.getDeparturesCached(context.Background(), now)
+	if err != nil || hit || len(got) != 1 || calls != 1 {
+		t.Fatalf("first fetch failed: len=%d hit=%v calls=%d err=%v", len(got), hit, calls, err)
 	}
 
 	// Second call within TTL hits cache without calling upstream.
-	got, err = h.getDeparturesCached(context.Background(), now.Add(15*time.Second))
-	if err != nil || len(got) != 1 || calls != 1 {
-		t.Fatalf("expected cache hit: len=%d calls=%d err=%v", len(got), calls, err)
+	got, hit, err = h.getDeparturesCached(context.Background(), now.Add(15*time.Second))
+	if err != nil || !hit || len(got) != 1 || calls != 1 {
+		t.Fatalf("expected cache hit: len=%d hit=%v calls=%d err=%v", len(got), hit, calls, err)
 	}
 
 	// After TTL, upstream returns 429 -> serves stale cache instead of 502.
 	failNext = true
-	got, err = h.getDeparturesCached(context.Background(), now.Add(45*time.Second))
-	if err != nil || len(got) != 1 || calls != 2 {
-		t.Fatalf("expected stale fallback on 429: len=%d calls=%d err=%v", len(got), calls, err)
+	got, hit, err = h.getDeparturesCached(context.Background(), now.Add(45*time.Second))
+	if err != nil || !hit || len(got) != 1 || calls != 2 {
+		t.Fatalf("expected stale fallback on 429: len=%d hit=%v calls=%d err=%v", len(got), hit, calls, err)
 	}
 
 	// Beyond maxStale, upstream error is surfaced.
-	_, err = h.getDeparturesCached(context.Background(), now.Add(10*time.Minute))
+	_, _, err = h.getDeparturesCached(context.Background(), now.Add(10*time.Minute))
 	if err == nil {
 		t.Fatalf("expected error once cache exceeds maxStale")
+	}
+}
+
+func TestParseTelemetryInput(t *testing.T) {
+	browserReq := httptest.NewRequest("GET", "/departures", nil)
+	if parseTelemetryInput(browserReq).isDevice() {
+		t.Fatalf("expected browser request without params not to be treated as device")
+	}
+
+	devReq := httptest.NewRequest("GET", "/departures?v_bat=3.91&p_bat=74&version=abc1234&dev=a1b2c3&boot=42&rst=deepsleep&rssi=-59&wifi_conn_ms=850&wakes=4&net_fail=1&epd_full=1&epd_part=3&epd_skip=0&wifi_ms=2100&http_ms=420&epd_ms=4800&awake_ms=7200&sleep_s=240", nil)
+	in := parseTelemetryInput(devReq)
+	if !in.isDevice() || !in.hasRich {
+		t.Fatalf("expected rich device telemetry: %+v", in)
+	}
+	if in.deviceID != "a1b2c3" || in.bootCount != 42 || in.rssi != -59 || in.wakes != 4 || in.netFail != 1 || in.epdPart != 3 || in.sleepSec != 240 {
+		t.Fatalf("unexpected parsed fields: %+v", in)
+	}
+}
+
+func TestDownsamplePointsUniform(t *testing.T) {
+	base := time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC)
+	pts := make([]BatteryPoint, 599)
+	for i := range pts {
+		pts[i] = BatteryPoint{Timestamp: base.Add(time.Duration(i) * time.Minute), VBat: 4.0}
+	}
+
+	got := downsamplePoints(pts, 300)
+	if len(got) != 300 {
+		t.Fatalf("expected exactly 300 downsampled points for 599 input points, got %d", len(got))
+	}
+	if !got[0].Timestamp.Equal(pts[0].Timestamp) {
+		t.Errorf("first point timestamp mismatch")
+	}
+	if !got[len(got)-1].Timestamp.Equal(pts[len(pts)-1].Timestamp) {
+		t.Errorf("last point timestamp mismatch")
+	}
+}
+
+func TestBuildTelemetryResponseSummaryAndVersions(t *testing.T) {
+	base := time.Date(2026, 12, 20, 8, 0, 0, 0, time.UTC)
+
+	// 400 rich points for hallway device (exceeds 300 downsample cap) + 2 USB points for dev unit.
+	var all []BatteryPoint
+	for i := 0; i < 400; i++ {
+		version := "v1"
+		if i >= 200 {
+			version = "v2"
+		}
+		rst := "deepsleep"
+		if i == 0 {
+			rst = "poweron"
+		} else if i == 250 {
+			rst = "brownout"
+		}
+		// 4 minutes between polls (240s), linear drain of 0.0005V / poll (~0.18V / day)
+		all = append(all, BatteryPoint{
+			VBat:            4.10 - float64(i)*0.0005,
+			PBat:            90 - i/10,
+			Version:         version,
+			Timestamp:       base.Add(time.Duration(i) * 4 * time.Minute),
+			DeviceID:        "hall01",
+			BootCount:       i * 4,
+			ResetReason:     rst,
+			RSSI:            -60,
+			WifiConnMs:      900,
+			Wakes:           4,
+			NetFail:         0,
+			EpdFull:         0,
+			EpdPart:         4,
+			EpdSkip:         0,
+			WifiMs:          1400,
+			HttpMs:          400,
+			EpdMs:           3600,
+			AwakeMs:         5400,
+			SleepSec:        240,
+			SuggestedSleepS: 240,
+			ReqMs:           80,
+			SLCacheHit:      i%2 == 0,
+		})
+	}
+	all = append(all, BatteryPoint{
+		VBat:      0.40,
+		PBat:      0,
+		Version:   "v2",
+		Timestamp: base.Add(10 * time.Minute),
+		DeviceID:  "dev002",
+	})
+
+	resp := buildTelemetryResponse(all, "hall01")
+	if len(resp.Devices) != 2 || resp.Devices[0] != "dev002" || resp.Devices[1] != "hall01" {
+		t.Fatalf("unexpected devices list: %+v", resp.Devices)
+	}
+	if resp.TotalPoints != 400 {
+		t.Fatalf("expected 400 total points for hall01, got %d", resp.TotalPoints)
+	}
+	if len(resp.Points) != 300 {
+		t.Fatalf("expected 300 downsampled chart points, got %d", len(resp.Points))
+	}
+
+	// True undownsampled median poll interval must still be 240s despite downsampling!
+	if resp.Summary.MedianPollS != 240 {
+		t.Errorf("expected undownsampled median poll 240s, got %.1f", resp.Summary.MedianPollS)
+	}
+	if resp.Summary.WakesPerPoll != 4 {
+		t.Errorf("expected 4 wakes/poll, got %.2f", resp.Summary.WakesPerPoll)
+	}
+	if resp.Summary.Resets != 2 || resp.Summary.Brownouts != 1 {
+		t.Errorf("expected 2 resets and 1 brownout, got resets=%d brownouts=%d", resp.Summary.Resets, resp.Summary.Brownouts)
+	}
+	if resp.Summary.Power == nil || resp.Summary.Power.TotalMAhDay <= 0 {
+		t.Fatalf("expected non-nil power budget: %+v", resp.Summary.Power)
+	}
+	if math.Abs(resp.Summary.SLCacheHitPct-50.0) > 0.2 {
+		t.Errorf("expected ~50%% SL cache hit rate, got %.1f%%", resp.Summary.SLCacheHitPct)
+	}
+	if len(resp.ByVersion) != 2 || resp.ByVersion[0].Version != "v1" || resp.ByVersion[1].Version != "v2" {
+		t.Fatalf("unexpected version summaries: %+v", resp.ByVersion)
+	}
+	if resp.Summary.MeasuredMvDay <= 0 {
+		t.Errorf("expected positive measured mV/day drain, got %.1f", resp.Summary.MeasuredMvDay)
 	}
 }

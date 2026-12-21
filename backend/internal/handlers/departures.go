@@ -72,24 +72,98 @@ type departuresResponse struct {
 
 type departuresResult struct {
 	departures []sl.Departure
+	cacheHit   bool
 	err        error
 }
 
+type weatherResult struct {
+	weather  *WeatherInfo
+	cacheHit bool
+}
+
+type telemetryInput struct {
+	vBat       float64
+	pBat       int
+	version    string
+	deviceID   string
+	bootCount  int
+	reset      string
+	rssi       int
+	wifiConnMs int
+	wakes      int
+	netFail    int
+	epdFull    int
+	epdPart    int
+	epdSkip    int
+	wifiMs     int
+	httpMs     int
+	epdMs      int
+	awakeMs    int
+	sleepSec   int
+	hasRich    bool
+}
+
+func (t telemetryInput) isDevice() bool {
+	return t.vBat != 0 || t.pBat != 0 || t.deviceID != ""
+}
+
+func parseTelemetryInput(r *http.Request) telemetryInput {
+	q := r.URL.Query()
+	vBat, _ := strconv.ParseFloat(q.Get("v_bat"), 64)
+	pBat, _ := strconv.Atoi(q.Get("p_bat"))
+	boot, _ := strconv.Atoi(q.Get("boot"))
+	rssi, _ := strconv.Atoi(q.Get("rssi"))
+	wifiConnMs, _ := strconv.Atoi(q.Get("wifi_conn_ms"))
+	wakes, _ := strconv.Atoi(q.Get("wakes"))
+	netFail, _ := strconv.Atoi(q.Get("net_fail"))
+	epdFull, _ := strconv.Atoi(q.Get("epd_full"))
+	epdPart, _ := strconv.Atoi(q.Get("epd_part"))
+	epdSkip, _ := strconv.Atoi(q.Get("epd_skip"))
+	wifiMs, _ := strconv.Atoi(q.Get("wifi_ms"))
+	httpMs, _ := strconv.Atoi(q.Get("http_ms"))
+	epdMs, _ := strconv.Atoi(q.Get("epd_ms"))
+	awakeMs, _ := strconv.Atoi(q.Get("awake_ms"))
+	sleepSec, _ := strconv.Atoi(q.Get("sleep_s"))
+
+	dev := q.Get("dev")
+	hasRich := dev != "" || q.Has("boot") || q.Has("wakes")
+
+	return telemetryInput{
+		vBat:       vBat,
+		pBat:       pBat,
+		version:    q.Get("version"),
+		deviceID:   dev,
+		bootCount:  boot,
+		reset:      q.Get("rst"),
+		rssi:       rssi,
+		wifiConnMs: wifiConnMs,
+		wakes:      wakes,
+		netFail:    netFail,
+		epdFull:    epdFull,
+		epdPart:    epdPart,
+		epdSkip:    epdSkip,
+		wifiMs:     wifiMs,
+		httpMs:     httpMs,
+		epdMs:      epdMs,
+		awakeMs:    awakeMs,
+		sleepSec:   sleepSec,
+		hasRich:    hasRich,
+	}
+}
+
 func (h *Handler) Departures(w http.ResponseWriter, r *http.Request) {
-	vBat, _ := strconv.ParseFloat(r.URL.Query().Get("v_bat"), 64)
-	pBat, _ := strconv.Atoi(r.URL.Query().Get("p_bat"))
-	version := r.URL.Query().Get("version")
+	reqStart := time.Now()
+	in := parseTelemetryInput(r)
 
 	now := time.Now()
-	telemetryDone := h.logTelemetryAsync(vBat, pBat, version)
 	departuresCh := h.fetchDeparturesAsync(r.Context(), now)
 	weatherCh := h.fetchWeatherAsync(r.Context(), now)
 
 	dr := <-departuresCh
-	weather := <-weatherCh
-	<-telemetryDone
+	wr := <-weatherCh
 
 	if dr.err != nil {
+		h.logTelemetry(in, 0, int(time.Since(reqStart).Milliseconds()), dr.cacheHit, wr.cacheHit)
 		log.Printf("error fetching departures: %v", dr.err)
 		http.Error(w, "upstream error", http.StatusBadGateway)
 		return
@@ -97,12 +171,16 @@ func (h *Handler) Departures(w http.ResponseWriter, r *http.Request) {
 
 	now = time.Now()
 	northbound := buildNorthbound(dr.departures, now)
+	suggested := suggestedSleep(northbound, now)
+	reqMs := int(time.Since(reqStart).Milliseconds())
+
+	h.logTelemetry(in, suggested, reqMs, dr.cacheHit, wr.cacheHit)
 
 	resp := departuresResponse{
 		Station:               stationName,
 		Northbound:            northbound,
-		Weather:               weather,
-		SuggestedSleepSeconds: suggestedSleep(northbound, now),
+		Weather:               wr.weather,
+		SuggestedSleepSeconds: suggested,
 		ServerTime:            now.Unix(),
 	}
 
@@ -110,88 +188,107 @@ func (h *Handler) Departures(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(resp)
 }
 
-func (h *Handler) logTelemetryAsync(vBat float64, pBat int, version string) <-chan struct{} {
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		if (vBat == 0 && pBat == 0) || h.firestore == nil {
-			return
-		}
+func (h *Handler) logTelemetry(in telemetryInput, suggestedSleepS, reqMs int, slCacheHit, weatherCacheHit bool) {
+	if !in.isDevice() || h.firestore == nil {
+		return
+	}
 
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
 
-		_, _, err := h.firestore.Collection("battery_telemetry").Add(ctx, map[string]interface{}{
-			"v_bat":     vBat,
-			"p_bat":     pBat,
-			"version":   version,
-			"timestamp": firestore.ServerTimestamp,
-		})
-		if err != nil {
-			log.Printf("failed to log battery telemetry to firestore: %v", err)
-		}
-	}()
-	return done
+	doc := map[string]interface{}{
+		"v_bat":             in.vBat,
+		"p_bat":             in.pBat,
+		"version":           in.version,
+		"timestamp":         firestore.ServerTimestamp,
+		"suggested_sleep_s": suggestedSleepS,
+		"req_ms":            reqMs,
+		"sl_cache_hit":      slCacheHit,
+		"weather_cache_hit": weatherCacheHit,
+	}
+	if in.hasRich {
+		doc["device_id"] = in.deviceID
+		doc["boot_count"] = in.bootCount
+		doc["reset_reason"] = in.reset
+		doc["rssi"] = in.rssi
+		doc["wifi_conn_ms"] = in.wifiConnMs
+		doc["wakes"] = in.wakes
+		doc["net_fail"] = in.netFail
+		doc["epd_full"] = in.epdFull
+		doc["epd_part"] = in.epdPart
+		doc["epd_skip"] = in.epdSkip
+		doc["wifi_ms"] = in.wifiMs
+		doc["http_ms"] = in.httpMs
+		doc["epd_ms"] = in.epdMs
+		doc["awake_ms"] = in.awakeMs
+		doc["sleep_s"] = in.sleepSec
+	}
+
+	_, _, err := h.firestore.Collection("battery_telemetry").Add(ctx, doc)
+	if err != nil {
+		log.Printf("failed to log battery telemetry to firestore: %v", err)
+	}
 }
 
-func (h *Handler) getDeparturesCached(ctx context.Context, now time.Time) ([]sl.Departure, error) {
+func (h *Handler) getDeparturesCached(ctx context.Context, now time.Time) ([]sl.Departure, bool, error) {
 	h.depMu.Lock()
 	defer h.depMu.Unlock()
 
 	if !h.depCachedAt.IsZero() && now.Sub(h.depCachedAt) < departuresCacheTTL {
-		return h.depCached, nil
+		return h.depCached, true, nil
 	}
 
 	d, err := h.fetchSL(ctx)
 	if err != nil {
 		if !h.depCachedAt.IsZero() && now.Sub(h.depCachedAt) < departuresMaxStale {
 			log.Printf("SL fetch failed (%v); serving cached departures from %s ago", err, now.Sub(h.depCachedAt).Round(time.Second))
-			return h.depCached, nil
+			return h.depCached, true, nil
 		}
-		return nil, err
+		return nil, false, err
 	}
 
 	h.depCached = d
 	h.depCachedAt = now
-	return d, nil
+	return d, false, nil
 }
 
-func (h *Handler) getWeatherCached(ctx context.Context, now time.Time) *WeatherInfo {
+func (h *Handler) getWeatherCached(ctx context.Context, now time.Time) (*WeatherInfo, bool) {
 	h.weatherMu.Lock()
 	defer h.weatherMu.Unlock()
 
 	if h.weatherCached != nil && now.Sub(h.weatherCachedAt) < weatherCacheTTL {
-		return h.weatherCached
+		return h.weatherCached, true
 	}
 
 	w, err := h.fetchWeather(ctx, now)
 	if err != nil {
 		if h.weatherCached != nil && now.Sub(h.weatherCachedAt) < weatherMaxStale {
 			log.Printf("SMHI fetch failed (%v); serving cached weather from %s ago", err, now.Sub(h.weatherCachedAt).Round(time.Second))
-			return h.weatherCached
+			return h.weatherCached, true
 		}
 		log.Printf("weather fetch error: %v", err)
-		return nil
+		return nil, false
 	}
 
 	h.weatherCached = w
 	h.weatherCachedAt = now
-	return w
+	return w, false
 }
 
 func (h *Handler) fetchDeparturesAsync(ctx context.Context, now time.Time) <-chan departuresResult {
 	ch := make(chan departuresResult, 1)
 	go func() {
-		d, err := h.getDeparturesCached(ctx, now)
-		ch <- departuresResult{d, err}
+		d, hit, err := h.getDeparturesCached(ctx, now)
+		ch <- departuresResult{departures: d, cacheHit: hit, err: err}
 	}()
 	return ch
 }
 
-func (h *Handler) fetchWeatherAsync(ctx context.Context, now time.Time) <-chan *WeatherInfo {
-	ch := make(chan *WeatherInfo, 1)
+func (h *Handler) fetchWeatherAsync(ctx context.Context, now time.Time) <-chan weatherResult {
+	ch := make(chan weatherResult, 1)
 	go func() {
-		ch <- h.getWeatherCached(ctx, now)
+		w, hit := h.getWeatherCached(ctx, now)
+		ch <- weatherResult{weather: w, cacheHit: hit}
 	}()
 	return ch
 }

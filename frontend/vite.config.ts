@@ -11,6 +11,11 @@ export default defineConfig({
         changeOrigin: true,
         rewrite: (path) => path.replace(/^\/_prod_battery/, '/battery'),
       },
+      '/_prod_telemetry': {
+        target: 'https://trafik-backend-489043292627.europe-north2.run.app',
+        changeOrigin: true,
+        rewrite: (path) => path.replace(/^\/_prod_telemetry/, '/telemetry'),
+      },
     },
   },
 })
