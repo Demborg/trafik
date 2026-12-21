@@ -253,3 +253,48 @@ func TestBuildTelemetryResponseSummaryAndVersions(t *testing.T) {
 		t.Errorf("expected positive measured mV/day drain, got %.1f", resp.Summary.MeasuredMvDay)
 	}
 }
+
+func TestBatchedTelemetryPolls(t *testing.T) {
+	base := time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC)
+	pts := []BatteryPoint{
+		{
+			VBat:            4.10,
+			PBat:            92,
+			Version:         "batch1",
+			Timestamp:       base,
+			DeviceID:        "hall01",
+			SuggestedSleepS: 180,
+		},
+		{
+			VBat:            4.10,
+			PBat:            92,
+			Version:         "batch1",
+			Timestamp:       base.Add(15 * time.Minute),
+			DeviceID:        "hall01",
+			Polls:           5,
+			Wakes:           15,
+			EpdPart:         15,
+			WifiMs:          10000, // 2000 ms avg per poll across 5 polls
+			HttpMs:          7500,  // 1500 ms avg per poll across 5 polls
+			EpdMs:           19500,
+			AwakeMs:         30000,
+			SleepSec:        900,
+			SuggestedSleepS: 180,
+		},
+	}
+
+	resp := buildTelemetryResponse(pts, "hall01")
+	if resp.Summary.RichPolls != 5 {
+		t.Errorf("expected RichPolls=5, got %d", resp.Summary.RichPolls)
+	}
+	if resp.Summary.WakesPerPoll != 3 {
+		t.Errorf("expected WakesPerPoll=3, got %.2f", resp.Summary.WakesPerPoll)
+	}
+	if resp.Summary.AvgHttpMs != 1500 {
+		t.Errorf("expected AvgHttpMs=1500, got %.1f", resp.Summary.AvgHttpMs)
+	}
+	// Per-poll interval = (900s + 30s) / 5 = 186s (NOT 900s!)
+	if resp.Summary.MedianPollS != 186 {
+		t.Errorf("expected MedianPollS=186s for batched 5-poll upload, got %.1f", resp.Summary.MedianPollS)
+	}
+}

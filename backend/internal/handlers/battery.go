@@ -36,6 +36,7 @@ type BatteryPoint struct {
 	ResetReason     string    `json:"reset_reason,omitempty" firestore:"reset_reason"`
 	RSSI            int       `json:"rssi,omitempty" firestore:"rssi"`
 	WifiConnMs      int       `json:"wifi_conn_ms,omitempty" firestore:"wifi_conn_ms"`
+	Polls           int       `json:"polls,omitempty" firestore:"polls"`
 	Wakes           int       `json:"wakes,omitempty" firestore:"wakes"`
 	NetFail         int       `json:"net_fail,omitempty" firestore:"net_fail"`
 	EpdFull         int       `json:"epd_full,omitempty" firestore:"epd_full"`
@@ -261,7 +262,14 @@ func annotateIntervals(points []BatteryPoint) {
 	lastByDev := make(map[string]time.Time)
 	for i := range points {
 		key := points[i].DeviceID
-		if prev, ok := lastByDev[key]; ok {
+		if points[i].Polls > 1 && points[i].SleepSec > 0 {
+			// Batched telemetry point covering multiple network polls:
+			// compute average per-poll interval across the batch.
+			perPoll := (float64(points[i].SleepSec) + float64(points[i].AwakeMs)/1000.0) / float64(points[i].Polls)
+			if perPoll >= 10 && perPoll <= 7200 {
+				points[i].ActualIntervalS = int(math.Round(perPoll))
+			}
+		} else if prev, ok := lastByDev[key]; ok {
 			dt := points[i].Timestamp.Sub(prev).Seconds()
 			if dt >= 10 && dt <= 7200 {
 				points[i].ActualIntervalS = int(math.Round(dt))
@@ -364,8 +372,12 @@ func computeSummary(points []BatteryPoint) TelemetrySummary {
 
 		// Period accumulators are non-zero on completed cycles (boot 0 sends 0s).
 		if p.Wakes > 0 || p.AwakeMs > 0 || p.SleepSec > 0 {
+			batchPolls := p.Polls
+			if batchPolls <= 0 {
+				batchPolls = 1
+			}
 			s.HasRichTelemetry = true
-			s.RichPolls++
+			s.RichPolls += batchPolls
 			s.TotalWakes += p.Wakes
 			s.NetFails += p.NetFail
 			s.EpdFull += p.EpdFull

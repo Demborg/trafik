@@ -37,6 +37,7 @@ export interface BatteryPoint {
   reset_reason?: string
   rssi?: number
   wifi_conn_ms?: number
+  polls?: number
   wakes?: number
   net_fail?: number
   epd_full?: number

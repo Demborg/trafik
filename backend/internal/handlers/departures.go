@@ -90,6 +90,7 @@ type telemetryInput struct {
 	reset      string
 	rssi       int
 	wifiConnMs int
+	polls      int
 	wakes      int
 	netFail    int
 	epdFull    int
@@ -114,6 +115,7 @@ func parseTelemetryInput(r *http.Request) telemetryInput {
 	boot, _ := strconv.Atoi(q.Get("boot"))
 	rssi, _ := strconv.Atoi(q.Get("rssi"))
 	wifiConnMs, _ := strconv.Atoi(q.Get("wifi_conn_ms"))
+	polls, _ := strconv.Atoi(q.Get("polls"))
 	wakes, _ := strconv.Atoi(q.Get("wakes"))
 	netFail, _ := strconv.Atoi(q.Get("net_fail"))
 	epdFull, _ := strconv.Atoi(q.Get("epd_full"))
@@ -137,6 +139,7 @@ func parseTelemetryInput(r *http.Request) telemetryInput {
 		reset:      q.Get("rst"),
 		rssi:       rssi,
 		wifiConnMs: wifiConnMs,
+		polls:      polls,
 		wakes:      wakes,
 		netFail:    netFail,
 		epdFull:    epdFull,
@@ -225,6 +228,9 @@ func (h *Handler) logTelemetry(in telemetryInput, suggestedSleepS, reqMs int, sl
 		doc["reset_reason"] = in.reset
 		doc["rssi"] = in.rssi
 		doc["wifi_conn_ms"] = in.wifiConnMs
+		if in.polls > 0 {
+			doc["polls"] = in.polls
+		}
 		doc["wakes"] = in.wakes
 		doc["net_fail"] = in.netFail
 		doc["epd_full"] = in.epdFull

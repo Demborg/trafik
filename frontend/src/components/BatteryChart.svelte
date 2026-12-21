@@ -193,12 +193,16 @@
     if (metric === 'active') {
       const richData = data
         .filter((d) => (d.awake_ms ?? 0) > 0)
-        .map((d) => ({
-          ...d,
-          awakeSec: (d.awake_ms ?? 0) / 1000,
-          wifiSec: (d.wifi_ms ?? 0) / 1000,
-          epdSec: (d.epd_ms ?? 0) / 1000,
-        }))
+        .map((d) => {
+          const pollDiv = Math.max(1, d.polls ?? 1)
+          return {
+            ...d,
+            pollDiv,
+            awakeSec: (d.awake_ms ?? 0) / 1000 / pollDiv,
+            wifiSec: (d.wifi_ms ?? 0) / 1000 / pollDiv,
+            epdSec: (d.epd_ms ?? 0) / 1000 / pollDiv,
+          }
+        })
 
       const yMax = Math.max(2, ...richData.map((d) => d.awakeSec)) * 1.15
       chart = Plot.plot({
@@ -274,11 +278,13 @@
                   minute: '2-digit',
                 })
                 const fails = d.net_fail ? ` · ${d.net_fail} fel` : ''
+                const batchPart = d.pollDiv > 1 ? `${d.pollDiv} polls · ` : ''
+                const perPoll = d.pollDiv > 1 ? '/poll' : ''
                 return [
-                  `${timeStr} (${d.wakes ?? 0} wakes${fails})`,
-                  `WiFi: ${formatMs(d.wifi_ms ?? 0)} (conn ${formatMs(d.wifi_conn_ms ?? 0)})`,
-                  `E-ink: ${formatMs(d.epd_ms ?? 0)} (${d.epd_full ?? 0}F/${d.epd_part ?? 0}P/${d.epd_skip ?? 0}S)`,
-                  `Totalt vaken: ${formatMs(d.awake_ms ?? 0)} / ${d.sleep_s ?? 0}s vila`,
+                  `${timeStr} (${batchPart}${d.wakes ?? 0} wakes${fails})`,
+                  `WiFi${perPoll}: ${formatMs((d.wifi_ms ?? 0) / d.pollDiv)} (conn ${formatMs(d.wifi_conn_ms ?? 0)})`,
+                  `E-ink${perPoll}: ${formatMs((d.epd_ms ?? 0) / d.pollDiv)} (${d.epd_full ?? 0}F/${d.epd_part ?? 0}P/${d.epd_skip ?? 0}S)`,
+                  `Vaken${perPoll}: ${formatMs((d.awake_ms ?? 0) / d.pollDiv)} · totalt ${d.sleep_s ?? 0}s vila`,
                 ].join('\n')
               },
             }),

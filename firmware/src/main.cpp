@@ -62,9 +62,13 @@ struct DisplaySnapshot {
     int laterSymbol[MAX_FORECAST_SLOTS];
 };
 
-// Cumulative per-period telemetry persisted in RTC memory and uploaded on the
-// next successful network poll (zero extra wakeups or radio packets).
+// Cumulative per-period telemetry persisted in RTC memory and uploaded once
+// every TELEMETRY_UPLOAD_INTERVAL_SEC (or immediately on boot/reset/error)
+// so normal polls skip backend Firestore writes entirely.
+static constexpr uint32_t TELEMETRY_UPLOAD_INTERVAL_SEC = 900;
+
 struct TelemetryAccum {
+    uint32_t polls;
     uint32_t wakes;
     uint32_t netFails;
     uint32_t epdFull;
@@ -128,6 +132,7 @@ static const char* resetReasonName(int reason) {
 }
 
 static void resetTelemetryAccum() {
+    telem.polls = 0;
     telem.wakes = 0;
     telem.netFails = 0;
     telem.epdFull = 0;
@@ -769,26 +774,37 @@ static NetworkResult fetchDepartures(float vBat, int pBat) {
         return { false, millis() - wifiStart, 0 };
     }
 
-    int rssi = WiFi.RSSI();
-    char devId[8];
-    getDeviceId(devId, sizeof(devId));
+    bool uploadTelemetry = (
+        bootCount == 0 ||
+        telem.sleepSec >= TELEMETRY_UPLOAD_INTERVAL_SEC ||
+        telem.netFails > 0 ||
+        telem.pendingReset != (int)ESP_RST_DEEPSLEEP
+    );
 
     char url[512];
-    snprintf(
-        url, sizeof(url),
-        "%s?v_bat=%.2f&p_bat=%d&version=%s&dev=%s&boot=%d&rst=%s&rssi=%d"
-        "&wifi_conn_ms=%lu&wakes=%lu&net_fail=%lu"
-        "&epd_full=%lu&epd_part=%lu&epd_skip=%lu"
-        "&wifi_ms=%lu&http_ms=%lu&epd_ms=%lu&awake_ms=%lu&sleep_s=%lu",
-        BACKEND_URL, vBat, pBat, FIRMWARE_VERSION, devId, bootCount,
-        resetReasonName(telem.pendingReset), rssi,
-        (unsigned long)wifiConnMs,
-        (unsigned long)telem.wakes, (unsigned long)telem.netFails,
-        (unsigned long)telem.epdFull, (unsigned long)telem.epdPart, (unsigned long)telem.epdSkip,
-        (unsigned long)telem.wifiMs, (unsigned long)telem.httpMs,
-        (unsigned long)telem.epdMs, (unsigned long)telem.awakeMs,
-        (unsigned long)telem.sleepSec
-    );
+    if (uploadTelemetry) {
+        int rssi = WiFi.RSSI();
+        char devId[8];
+        getDeviceId(devId, sizeof(devId));
+
+        snprintf(
+            url, sizeof(url),
+            "%s?v_bat=%.2f&p_bat=%d&version=%s&dev=%s&boot=%d&rst=%s&rssi=%d"
+            "&wifi_conn_ms=%lu&polls=%lu&wakes=%lu&net_fail=%lu"
+            "&epd_full=%lu&epd_part=%lu&epd_skip=%lu"
+            "&wifi_ms=%lu&http_ms=%lu&epd_ms=%lu&awake_ms=%lu&sleep_s=%lu",
+            BACKEND_URL, vBat, pBat, FIRMWARE_VERSION, devId, bootCount,
+            resetReasonName(telem.pendingReset), rssi,
+            (unsigned long)wifiConnMs,
+            (unsigned long)telem.polls, (unsigned long)telem.wakes, (unsigned long)telem.netFails,
+            (unsigned long)telem.epdFull, (unsigned long)telem.epdPart, (unsigned long)telem.epdSkip,
+            (unsigned long)telem.wifiMs, (unsigned long)telem.httpMs,
+            (unsigned long)telem.epdMs, (unsigned long)telem.awakeMs,
+            (unsigned long)telem.sleepSec
+        );
+    } else {
+        copyStr(url, sizeof(url), BACKEND_URL);
+    }
 
     char host[128];
     extractUrlHost(BACKEND_URL, host, sizeof(host));
@@ -864,12 +880,12 @@ static NetworkResult fetchDepartures(float vBat, int pBat) {
     WiFi.mode(WIFI_OFF);
     uint32_t wifiTotalMs = millis() - wifiStart;
 
-    Serial.printf("HTTP %d | wifi=%lums(fast=%d) dns=%lums(cached=%d) tls=%lums get=%lums body=%lums\n",
-                  code, (unsigned long)wifiConnMs, fastWifi ? 1 : 0,
+    Serial.printf("HTTP %d | telem=%d wifi=%lums(fast=%d) dns=%lums(cached=%d) tls=%lums get=%lums body=%lums\n",
+                  code, uploadTelemetry ? 1 : 0, (unsigned long)wifiConnMs, fastWifi ? 1 : 0,
                   (unsigned long)dnsMs, usedCachedIp ? 1 : 0,
                   (unsigned long)tlsMs, (unsigned long)getMs, (unsigned long)bodyMs);
 
-    if (success) {
+    if (success && uploadTelemetry) {
         resetTelemetryAccum();
     }
     return { success, wifiTotalMs, httpMs };
@@ -908,7 +924,9 @@ void setup() {
         networkSuccess = net.success;
         telem.wifiMs += net.wifiTotalMs;
         telem.httpMs += net.httpMs;
-        if (!networkSuccess) {
+        if (networkSuccess) {
+            telem.polls++;
+        } else {
             telem.netFails++;
         }
 
