@@ -1,6 +1,7 @@
 #include <Arduino.h>
 #include <SPI.h>
 #include <WiFi.h>
+#include <WiFiClientSecure.h>
 #include <HTTPClient.h>
 #include <ArduinoJson.h>
 #include <Adafruit_GFX.h>
@@ -76,11 +77,31 @@ struct TelemetryAccum {
     int pendingReset;
 };
 
+// Cached WiFi association, IP lease, and resolved backend IP persisted in RTC
+// memory so deep-sleep wakes skip channel scanning, DHCP, and DNS lookups.
+struct NetCache {
+    bool wifiValid;
+    uint8_t bssid[6];
+    int32_t channel;
+    uint32_t ip;
+    uint32_t gateway;
+    uint32_t subnet;
+    uint32_t dns1;
+    uint32_t dns2;
+
+    bool serverIpValid;
+    uint32_t serverIp;
+    uint8_t serverIpAge;
+};
+
+static constexpr uint8_t SERVER_IP_MAX_AGE = 30;
+
 RTC_DATA_ATTR static int bootCount = 0;
 RTC_DATA_ATTR static char cachedPayload[4096] = {0};
 RTC_DATA_ATTR static int cyclesUntilNextPoll = 0;
 RTC_DATA_ATTR static DisplaySnapshot prevSnapshot = {};
 RTC_DATA_ATTR static TelemetryAccum telem = {};
+RTC_DATA_ATTR static NetCache netCache = {};
 
 static void getDeviceId(char* dst, size_t dstSize) {
     uint64_t mac = ESP.getEfuseMac();
@@ -653,22 +674,68 @@ static void syncSystemTime(JsonDocument& doc) {
     }
 }
 
-static void connectToWiFi() {
-    Serial.printf("Connecting to %s", WIFI_SSID);
-    WiFi.mode(WIFI_STA);
-    WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-
+static bool waitForWiFi(uint32_t timeoutMs) {
     unsigned long start = millis();
-    while (WiFi.status() != WL_CONNECTED && millis() - start < 15000) {
-        delay(250);
-        Serial.print(".");
+    while (WiFi.status() != WL_CONNECTED && (millis() - start) < timeoutMs) {
+        delay(20);
+    }
+    return WiFi.status() == WL_CONNECTED;
+}
+
+static bool connectToWiFi(bool& usedFastPath) {
+    usedFastPath = false;
+    WiFi.persistent(false);
+    WiFi.mode(WIFI_STA);
+
+    if (netCache.wifiValid) {
+        WiFi.config(IPAddress(netCache.ip), IPAddress(netCache.gateway),
+                    IPAddress(netCache.subnet), IPAddress(netCache.dns1),
+                    IPAddress(netCache.dns2));
+        WiFi.begin(WIFI_SSID, WIFI_PASSWORD, netCache.channel, netCache.bssid, true);
+        if (waitForWiFi(4000)) {
+            usedFastPath = true;
+            Serial.printf("WiFi fast reconnect ok! IP: %s\n", WiFi.localIP().toString().c_str());
+            return true;
+        }
+        Serial.println("WiFi fast reconnect failed, falling back to full scan + DHCP");
+        netCache.wifiValid = false;
+        WiFi.disconnect(false);
+        WiFi.config(INADDR_NONE, INADDR_NONE, INADDR_NONE);
     }
 
-    if (WiFi.status() == WL_CONNECTED) {
-        Serial.printf("\nConnected! IP: %s\n", WiFi.localIP().toString().c_str());
-    } else {
-        Serial.println("\nWiFi connection failed!");
+    Serial.printf("Connecting to %s...\n", WIFI_SSID);
+    WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+    if (!waitForWiFi(12000)) {
+        Serial.println("WiFi connection failed!");
+        return false;
     }
+
+    const uint8_t* bssid = WiFi.BSSID();
+    if (bssid) {
+        memcpy(netCache.bssid, bssid, sizeof(netCache.bssid));
+        netCache.channel = WiFi.channel();
+        netCache.ip = (uint32_t)WiFi.localIP();
+        netCache.gateway = (uint32_t)WiFi.gatewayIP();
+        netCache.subnet = (uint32_t)WiFi.subnetMask();
+        netCache.dns1 = (uint32_t)WiFi.dnsIP(0);
+        netCache.dns2 = (uint32_t)WiFi.dnsIP(1);
+        netCache.wifiValid = true;
+    }
+
+    Serial.printf("Connected! IP: %s ch=%d dns=%s,%s\n",
+                  WiFi.localIP().toString().c_str(), WiFi.channel(),
+                  WiFi.dnsIP(0).toString().c_str(), WiFi.dnsIP(1).toString().c_str());
+    return true;
+}
+
+static void extractUrlHost(const char* url, char* dst, size_t dstSize) {
+    const char* start = strstr(url, "://");
+    start = start ? start + 3 : url;
+    const char* end = strchr(start, '/');
+    size_t len = end ? (size_t)(end - start) : strlen(start);
+    if (len >= dstSize) len = dstSize - 1;
+    memcpy(dst, start, len);
+    dst[len] = '\0';
 }
 
 struct NetworkResult {
@@ -679,11 +746,12 @@ struct NetworkResult {
 
 static NetworkResult fetchDepartures(float vBat, int pBat) {
     uint32_t wifiStart = millis();
-    connectToWiFi();
+    bool fastWifi = false;
+    bool connected = connectToWiFi(fastWifi);
     uint32_t wifiConnMs = millis() - wifiStart;
 
-    if (WiFi.status() != WL_CONNECTED) {
-        WiFi.disconnect(true);
+    if (!connected) {
+        WiFi.disconnect(false);
         WiFi.mode(WIFI_OFF);
         return { false, millis() - wifiStart, 0 };
     }
@@ -692,8 +760,6 @@ static NetworkResult fetchDepartures(float vBat, int pBat) {
     char devId[8];
     getDeviceId(devId, sizeof(devId));
 
-    Serial.println("Fetching departures...");
-    HTTPClient http;
     char url[512];
     snprintf(
         url, sizeof(url),
@@ -710,16 +776,63 @@ static NetworkResult fetchDepartures(float vBat, int pBat) {
         (unsigned long)telem.epdMs, (unsigned long)telem.awakeMs,
         (unsigned long)telem.sleepSec
     );
-    http.begin(url);
-    http.setTimeout(10000);
+
+    char host[128];
+    extractUrlHost(BACKEND_URL, host, sizeof(host));
 
     uint32_t httpStart = millis();
-    int code = http.GET();
-    Serial.printf("HTTP %d\n", code);
+    IPAddress serverIp;
+    bool usedCachedIp = false;
+    bool dnsOk = false;
+
+    if (netCache.serverIpValid && netCache.serverIpAge < SERVER_IP_MAX_AGE) {
+        serverIp = IPAddress(netCache.serverIp);
+        netCache.serverIpAge++;
+        usedCachedIp = true;
+        dnsOk = true;
+    } else if (WiFi.hostByName(host, serverIp)) {
+        netCache.serverIp = (uint32_t)serverIp;
+        netCache.serverIpValid = true;
+        netCache.serverIpAge = 0;
+        dnsOk = true;
+    }
+    uint32_t dnsMs = millis() - httpStart;
+
+    WiFiClientSecure client;
+    client.setInsecure();
+    client.setTimeout(10);
+
+    uint32_t tlsStart = millis();
+    bool tlsOk = dnsOk && client.connect(serverIp, 443, host, nullptr, nullptr, nullptr);
+    // If cached IP failed to connect, re-resolve DNS once and retry
+    if (!tlsOk && usedCachedIp) {
+        netCache.serverIpValid = false;
+        if (WiFi.hostByName(host, serverIp)) {
+            netCache.serverIp = (uint32_t)serverIp;
+            netCache.serverIpValid = true;
+            netCache.serverIpAge = 0;
+            tlsOk = client.connect(serverIp, 443, host, nullptr, nullptr, nullptr);
+        }
+    }
+    uint32_t tlsMs = millis() - tlsStart;
+
+    HTTPClient http;
+    http.setTimeout(10000);
+    http.setReuse(false);
+
+    uint32_t getStart = millis();
+    int code = -1;
+    if (tlsOk && http.begin(client, url)) {
+        code = http.GET();
+    }
+    uint32_t getMs = millis() - getStart;
 
     bool success = false;
+    uint32_t bodyMs = 0;
     if (code == HTTP_CODE_OK) {
+        uint32_t bodyStart = millis();
         String body = http.getString();
+        bodyMs = millis() - bodyStart;
         if (body.length() < sizeof(cachedPayload)) {
             strncpy(cachedPayload, body.c_str(), sizeof(cachedPayload) - 1);
             cachedPayload[sizeof(cachedPayload) - 1] = '\0';
@@ -728,14 +841,20 @@ static NetworkResult fetchDepartures(float vBat, int pBat) {
             Serial.printf("Response too large for cache (%d bytes)\n", body.length());
         }
     } else {
-        Serial.printf("Error: %s\n", http.errorToString(code).c_str());
+        Serial.printf("HTTP error: %s\n", http.errorToString(code).c_str());
     }
     uint32_t httpMs = millis() - httpStart;
 
     http.end();
-    WiFi.disconnect(true);
+    client.stop();
+    WiFi.disconnect(false);
     WiFi.mode(WIFI_OFF);
     uint32_t wifiTotalMs = millis() - wifiStart;
+
+    Serial.printf("HTTP %d | wifi=%lums(fast=%d) dns=%lums(cached=%d) tls=%lums get=%lums body=%lums\n",
+                  code, (unsigned long)wifiConnMs, fastWifi ? 1 : 0,
+                  (unsigned long)dnsMs, usedCachedIp ? 1 : 0,
+                  (unsigned long)tlsMs, (unsigned long)getMs, (unsigned long)bodyMs);
 
     if (success) {
         resetTelemetryAccum();
